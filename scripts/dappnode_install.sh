@@ -1012,7 +1012,7 @@ add_profile_to_shell() {
     else
         # Linux: determine user home from /etc/passwd
         local user_name
-        user_name=$(grep 1000 /etc/passwd | cut -f 1 -d:)
+        user_name=$(awk -F: '$3==1000 {print $1; exit}' /etc/passwd || true)
         if [ -n "$user_name" ]; then
             user_home="/home/$user_name"
         else
@@ -1110,7 +1110,7 @@ installExtraDpkg() {
 addUserToDockerGroup() {
     # UID is provided to the first regular user created in the system
     local user
-    user=$(grep 1000 "/etc/passwd" | cut -f 1 -d:)
+    user=$(awk -F: '$3==1000 {print $1; exit}' /etc/passwd || true)
 
     # If USER is not found, warn the user and return
     if [ -z "$user" ]; then
