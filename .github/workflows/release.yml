@@ -6,6 +6,9 @@ name: Pre-release
 #
 # Runs when the profile changes on master. It does nothing unless the profile holds
 # exactly the versions of the latest core on-chain and that core has no release here.
+#
+# A custom release is a manual run with custom_tag, from any branch. It builds the
+# profile on that branch as it is, without comparing it with the chain.
 on:
   push:
     branches: [master]
@@ -13,9 +16,13 @@ on:
   workflow_dispatch:
     inputs:
       rebuild:
-        description: "Rebuild and replace the release of the current core version, e.g. after an installer fix"
+        description: "Replace the existing pre-release of this version, e.g. after an installer fix"
         type: boolean
         default: false
+      custom_tag:
+        description: "Custom release: build the profile of this branch as it is, under this tag, e.g. v0.3.31-test.1"
+        type: string
+        default: ""
 
 concurrency:
   group: release
@@ -29,10 +36,11 @@ jobs:
   resolve:
     name: Check the release
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/master' || inputs.custom_tag
     outputs:
       release: ${{ steps.decide.outputs.release }}
-      core: ${{ steps.check.outputs.tag }}
+      core: ${{ steps.decide.outputs.tag }}
+      replace: ${{ steps.decide.outputs.replace }}
     steps:
       - uses: actions/checkout@v4
 
@@ -40,6 +48,7 @@ jobs:
       # that does not match is skipped, so unrelated profile edits do not turn red.
       - name: Compare the profile with the on-chain core
         id: check
+        if: ${{ !inputs.custom_tag }}
         env:
           STRICT: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
@@ -50,29 +59,64 @@ jobs:
             --volume "$PWD:$PWD" --volume "$output_dir:$output_dir" \
             --workdir "$PWD" "$TROPIBOT_IMAGE" release-runner "${args[@]}"
 
-      - name: Skip a core version that is already released
+      - name: Decide what to release
         id: decide
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MATCHES: ${{ steps.check.outputs.release }}
-          TAG: ${{ steps.check.outputs.tag }}
-          REBUILD: ${{ inputs.rebuild || false }}
+          CORE_TAG: ${{ steps.check.outputs.tag }}
           REASON: ${{ steps.check.outputs.reason }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+          REBUILD: ${{ inputs.rebuild || false }}
         run: |
-          release="$MATCHES"
-          if [ "$release" != "true" ]; then
-            echo "::warning::No release: ${REASON}. Merge the proposed versions pull request."
+          if [ -n "$CUSTOM_TAG" ]; then
+            # A plain vX.Y.Z is the name of the release that matches that core on-chain.
+            if ! [[ "$CUSTOM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z][0-9A-Za-z.-]*$ ]]; then
+              echo "::error::custom_tag must be a version with a suffix, like v0.3.31-test.1. A plain vX.Y.Z is kept for the release that matches that core on-chain."
+              exit 1
+            fi
+            for name in BIND IPFS VPN DAPPMANAGER WIFI HTTPS WIREGUARD NOTIFICATIONS PREMIUM; do
+              if ! grep -Eq "^export ${name}_VERSION=\"[^\"]+\"" .dappnode_profile; then
+                echo "::error::.dappnode_profile does not set ${name}_VERSION."
+                exit 1
+              fi
+            done
+            tag="$CUSTOM_TAG"
+            release=true
+          else
+            tag="$CORE_TAG"
+            release="$MATCHES"
+            if [ "$release" != "true" ]; then
+              echo "::warning::No release: ${REASON}. Merge the proposed versions pull request."
+            fi
           fi
-          if [ "$release" = "true" ] && [ "$REBUILD" != "true" ]; then
-            if found="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .tag_name 2>&1)"; then
-              echo "::notice::${TAG} is already released. Run this workflow by hand with rebuild to replace it."
-              release=false
-            elif ! grep -q "HTTP 404" <<<"$found"; then
-              echo "::error::Could not check whether ${TAG} is already released: ${found}"
+
+          replace=false
+          if [ "$release" = "true" ]; then
+            if prerelease="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq .prerelease 2>&1)"; then
+              if [ "$REBUILD" != "true" ] && [ -n "$CUSTOM_TAG" ]; then
+                echo "::error::${tag} is already released. Choose another custom_tag, or tick rebuild to replace it."
+                exit 1
+              elif [ "$REBUILD" != "true" ]; then
+                echo "::notice::${tag} is already released. Run this workflow by hand with rebuild to replace it."
+                release=false
+              elif [ "$prerelease" != "true" ]; then
+                # Replacing it would turn the release that installs use back into a pre-release.
+                echo "::error::${tag} is no longer a pre-release, so it is not replaced. Publish the fix as a custom release, like ${tag%%-*}-fix.1, and promote that."
+                exit 1
+              else
+                replace=true
+              fi
+            elif ! grep -q "HTTP 404" <<<"$prerelease"; then
+              echo "::error::Could not check whether ${tag} is already released: ${prerelease}"
               exit 1
             fi
           fi
-          echo "release=${release}" >>"$GITHUB_OUTPUT"
+          {
+            echo "release=${release}"
+            echo "tag=${tag}"
+            echo "replace=${replace}"
+          } >>"$GITHUB_OUTPUT"
 
   build-debian-attended:
     name: Build Debian attended ISO
@@ -206,6 +250,8 @@ jobs:
           mv artifacts/ubuntu-unattended-sha/* .
           cp .dappnode_profile dappnode_profile.sh
       - name: Write release content
+        env:
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
         run: |
           DEBIAN_ATTENDED_ISO=$(basename "$(find images/ -type f -name '*-debian-*-attended.iso' -print -quit)")
           DEBIAN_UNATTENDED_ISO=$(basename "$(find images/ -type f -name '*-debian-*-unattended.iso' -print -quit)")
@@ -215,7 +261,13 @@ jobs:
           SHASUM_UBUNTU_UNATTENDED=$(sed "s#images/##g" SHASUM_UBUNTU_UNATTENDED.txt)
           VERSIONS_TABLE=$(docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:$PWD" --workdir "$PWD" \
             "$TROPIBOT_IMAGE" release-runner installer table --workspace "$PWD")
+          CUSTOM_NOTE=""
+          if [ -n "$CUSTOM_TAG" ]; then
+            CUSTOM_NOTE=$(printf '> [!WARNING]\n> Custom build from `%s`. Its package versions were chosen by hand and were not compared with the core on-chain.\n' "$GITHUB_REF_NAME")
+          fi
           cat > CHANGELOG.md <<EOF
+          $CUSTOM_NOTE
+
           # Versions
           | Package | Version |
           |---|---|
@@ -264,6 +316,13 @@ jobs:
         run: |
           echo "Images directory content:"
           ls -lrt images/
+      # The tag goes with it, so the new one points at the commit that was built.
+      - name: Remove the pre-release being replaced
+        if: needs.resolve.outputs.replace == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.core }}
+        run: gh release delete "$TAG" --cleanup-tag --yes
       - name: Create pre-release
         uses: softprops/action-gh-release@v2
         with:
