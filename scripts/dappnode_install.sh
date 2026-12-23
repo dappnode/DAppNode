@@ -77,9 +77,6 @@ trap '[ "$BASH_SUBSHELL" -ne 0 ] || die "Stopped at line $LINENO: $BASH_COMMAND"
 # Required so commands like `dappnode_wireguard` (defined as aliases in `.dappnode_profile`) work.
 shopt -s expand_aliases
 
-# Ensure array is always defined (avoid `set -u` edge cases)
-DNCORE_COMPOSE_ARGS=()
-
 usage() {
     cat <<'EOF'
 Usage: dappnode_install.sh [options]
@@ -100,10 +97,16 @@ are kept. The installer only:
   - installs the packages asked for with --packages, --lite or --minimal that are not installed
   - restores the compose files that are missing or not valid
   - updates the dappmanager, with --update
+  - starts what it installed or updated, and BIND and the dappmanager if they are not running
 To reset the settings of a package remove its container and its compose file, and run the installer with --packages <name>
 
 Environment variables (also supported):
         UPDATE, STATIC_IP, LOCAL_PROFILE_PATH, IPFS_ENDPOINT, PROFILE_URL, MINIMAL, LITE, PACKAGES
+
+Exit codes:
+  0  Done
+  1  Stopped, the last lines say why. Run the installer again to complete it
+  3  Finished, but the packages of the last lines did not start or could not be repaired
 EOF
 }
 
@@ -221,7 +224,7 @@ last_line() {
 }
 
 # Wait until dappmanager publishes INTERNAL_IP via its local HTTP endpoint.
-# Runs the curl inside the provided container and exits with error on timeout.
+# Runs the curl inside the provided container and returns an error on timeout.
 # Usage: wait_for_internal_ip <container_name> [timeout_seconds] [initial_sleep_seconds] [final_sleep_seconds]
 wait_for_internal_ip() {
     local container_name="$1"
@@ -245,7 +248,8 @@ wait_for_internal_ip() {
 
     while true; do
         if (( SECONDS - start_seconds >= timeout_seconds )); then
-            die "Timed out after ${timeout_seconds}s waiting for INTERNAL_IP and HOSTNAME from dappmanager (expected HTTP 200 with non-empty values). Last seen: INTERNAL_IP code=${internal_http_code:-?} value=${internal_value:-<empty>}; HOSTNAME code=${hostname_http_code:-?} value=${hostname_value:-<empty>}"
+            error "Timed out after ${timeout_seconds}s waiting for INTERNAL_IP and HOSTNAME from dappmanager (expected HTTP 200 with non-empty values). Last seen: INTERNAL_IP code=${internal_http_code:-?} value=${internal_value:-<empty>}; HOSTNAME code=${hostname_http_code:-?} value=${hostname_value:-<empty>}"
+            return 1
         fi
 
         # Must be executed inside the dappmanager container.
@@ -280,6 +284,20 @@ wait_for_internal_ip() {
     done
 }
 
+# Dappnode cannot work without these two: check that they stay up, and that the dappmanager is ready
+check_core_running() {
+    local container="DAppNodeCore-dappmanager.dnp.dappnode.eth"
+
+    if [[ " ${FAILED_PKGS[*]-}" != *" DAPPMANAGER did"* ]]; then
+        if ! is_running DAPPMANAGER || ! wait_for_internal_ip "$container" 120 20 10 || ! is_running DAPPMANAGER; then
+            FAILED_PKGS+=("DAPPMANAGER is not ready. Check its logs with: docker logs ${container}")
+        fi
+    fi
+    if [[ " ${PKGS[*]} " == *" BIND "* && " ${FAILED_PKGS[*]-}" != *" BIND did"* ]] && ! is_running BIND; then
+        FAILED_PKGS+=("BIND is not running. Check its logs with: docker logs DAppNodeCore-bind.dnp.dappnode.eth")
+    fi
+}
+
 # Print VPN access credentials (Wireguard + OpenVPN) after core has started.
 # Works on both Linux and macOS as long as the relevant containers are running.
 print_vpn_access_credentials() {
@@ -304,10 +322,6 @@ print_vpn_access_credentials() {
         log "No VPN package selected (VPN/WIREGUARD). Skipping credentials output."
         return 0
     fi
-
-    log ""
-    log "Waiting for VPN initialization..."
-    wait_for_internal_ip "DAppNodeCore-dappmanager.dnp.dappnode.eth" 120 20 10
 
     log ""
     log "##############################################"
@@ -342,17 +356,6 @@ print_vpn_access_credentials() {
 # True on a node that is already running or has run dappnode, false on a new one
 is_existing_node() {
     [ -n "$(docker ps -aq -f name=DAppNodeCore-)" ]
-}
-
-# Build docker compose "-f <file>" args from downloaded compose files.
-# This avoids depending on alias expansion or profile-generated strings.
-build_dncore_compose_args() {
-    DNCORE_COMPOSE_ARGS=()
-    local file
-    while IFS= read -r file; do
-        [[ -n "$file" ]] || continue
-        DNCORE_COMPOSE_ARGS+=( -f "$file" )
-    done < <(find "${DAPPNODE_CORE_DIR}" -name 'docker-compose-*.yml' -print 2>/dev/null | sort)
 }
 
 ##################
@@ -638,10 +641,14 @@ check_https_ports_conflict() {
 
 # Check that ports required by VPN/Wireguard are not already in use by another process.
 # Must be called after PKGS is populated. Exits with a helpful error on conflict.
-# Ports held by our own dappnode core VPN/Wireguard containers are not conflicts.
 check_vpn_ports_conflict() {
     if ! command -v lsof >/dev/null 2>&1; then
         return  # cannot check; proceed and let the container report a bind error
+    fi
+
+    # A conflict must not stop the repair of the other packages: it is reported when the package does not start
+    if is_existing_node; then
+        return
     fi
 
     local pkg
@@ -649,16 +656,11 @@ check_vpn_ports_conflict() {
         case "$pkg" in
             WIREGUARD)
                 if is_port_listening 51820 udp; then
-                    # Port 51820 is in use; check if it's our own Wireguard container
-                    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qE "^DAppNodeCore-.*wireguard.*\.dnp\.dappnode\.eth$"; then
-                        log "Port 51820/UDP is held by the existing DAppNode Wireguard container."
-                    else
-                        error "Port 51820/UDP is already in use on this host."
-                        error "This port is required by the Wireguard package and must be free before installing."
-                        error "Free up port 51820 and re-run the installer, or — if you do not need VPN"
-                        error "connectivity — consider using --minimal instead (advanced users only)."
-                        exit 1
-                    fi
+                    error "Port 51820/UDP is already in use on this host."
+                    error "This port is required by the Wireguard package and must be free before installing."
+                    error "Free up port 51820 and re-run the installer, or — if you do not need VPN"
+                    error "connectivity — consider using --minimal instead (advanced users only)."
+                    exit 1
                 fi
                 ;;
             VPN)
@@ -666,16 +668,11 @@ check_vpn_ports_conflict() {
                 is_port_listening 1194 udp && vpn_blocked+=(1194/UDP)
                 is_port_listening 8092 tcp && vpn_blocked+=(8092/TCP)
                 if [[ ${#vpn_blocked[@]} -gt 0 ]]; then
-                    # Port(s) in use; check if held by our own OpenVPN container
-                    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^DAppNodeCore-vpn.dnp.dappnode.eth$"; then
-                        log "Port(s) ${vpn_blocked[*]} are held by the existing DAppNode VPN container."
-                    else
-                        error "Port(s) ${vpn_blocked[*]} are already in use on this host."
-                        error "These ports are required by the OpenVPN package and must be free before installing."
-                        error "Free up the port(s) and re-run the installer, or — if you do not need VPN"
-                        error "connectivity — consider using --minimal instead (advanced users only)."
-                        exit 1
-                    fi
+                    error "Port(s) ${vpn_blocked[*]} are already in use on this host."
+                    error "These ports are required by the OpenVPN package and must be free before installing."
+                    error "Free up the port(s) and re-run the installer, or — if you do not need VPN"
+                    error "connectivity — consider using --minimal instead (advanced users only)."
+                    exit 1
                 fi
                 ;;
         esac
@@ -822,6 +819,10 @@ add_installed_packages() {
     local comp yml_file
     for comp in BIND IPFS VPN WIREGUARD HTTPS WIFI NOTIFICATIONS PREMIUM CORE NEXUS_PROOFS; do
         [[ " ${PKGS[*]} " != *" ${comp} "* ]] || continue
+        if is_pending "$comp"; then
+            PKGS+=("$comp")
+            continue
+        fi
         yml_file="${DAPPNODE_CORE_DIR}/docker-compose-$(package_name "$comp").yml"
         case "$comp" in
             BIND)
@@ -931,6 +932,7 @@ decide_action() {
         printf -v "$action" skip
         printf -v "$ver" '%s' "$installed"
         warn "The compose file of ${comp} ${installed:-(development version)} is missing or not valid and cannot be restored. Install it again from the UI"
+        FAILED_PKGS+=("${comp} has no valid compose file. Install it again from the UI")
     fi
 }
 
@@ -989,6 +991,7 @@ resolve_packages() {
     for comp in "${PKGS[@]}"; do
         ver="${comp}_VERSION"
         decide_action "$comp"
+        if needs_start "$comp"; then printf -v "${comp}_START" true; else printf -v "${comp}_START" false; fi
         log "Processing $comp: ${!ver-}"
 
         raw_version_ref="${!ver-}"
@@ -1226,7 +1229,7 @@ next_compose() {
 dappnode_core_download() {
     for comp in "${PKGS[@]}"; do
         ver="${comp}_VERSION"
-        local action="${comp}_ACTION"
+        local action="${comp}_ACTION" start="${comp}_START"
         if [[ ${!ver} != dev:* && "${!action}" != "skip" ]]; then
             local manifest_file_var="${comp}_MANIFEST_FILE"
 
@@ -1240,10 +1243,11 @@ dappnode_core_download() {
                 esac
                 # It keeps running as it is, do not stop the repair of the rest
                 warn "Could not restore the compose file of ${comp}"
+                FAILED_PKGS+=("${comp} has no valid compose file, and it could not be downloaded")
                 printf -v "$action" skip
                 continue
             fi
-            if ! images_loaded "$(next_compose "$comp")"; then
+            if [[ "${!start}" == "true" ]] && ! images_loaded "$(next_compose "$comp")"; then
                 stage_image "$comp" || die "Could not download ${comp}. No package was changed"
             fi
         fi
@@ -1253,8 +1257,8 @@ dappnode_core_download() {
 dappnode_core_load() {
     for comp in "${PKGS[@]}"; do
         ver="${comp}_VERSION"
-        local file_var="${comp}_FILE" action="${comp}_ACTION"
-        [[ "${!action}" != "skip" ]] || continue
+        local file_var="${comp}_FILE" action="${comp}_ACTION" start="${comp}_START"
+        [[ "${!action}" != "skip" && "${!start}" == "true" ]] || continue
         if [[ ${!ver} != dev:* ]] && ! images_loaded "$(next_compose "$comp")"; then
             docker load -i "${!file_var}" 2>&1 | tee -a "$LOGFILE"
         fi
@@ -1264,7 +1268,13 @@ dappnode_core_load() {
 # Move the checked files to their place, each one in a single step. If this is interrupted
 # all the files are still valid, and the next run does the rest
 dappnode_core_place() {
-    local action yml_file_var manifest_file_var file staged
+    local action start yml_file_var manifest_file_var file staged
+
+    for comp in "${PKGS[@]}"; do
+        start="${comp}_START"
+        [[ "${!start}" != "true" ]] || echo "$comp"
+    done >"$PENDING_FILE"
+
     for comp in "${PKGS[@]}"; do
         action="${comp}_ACTION"
         [[ "${!action}" != "skip" ]] || continue
@@ -1405,15 +1415,72 @@ add_profile_to_shell() {
     done
 }
 
+# True if all the containers of a package are running
+is_running() {
+    local containers
+    containers="$(containers_of "$1")"
+    # shellcheck disable=SC2086
+    [ -n "$containers" ] && [ -z "$(docker inspect -f '{{.State.Status}}' $containers | grep -vx running || true)" ]
+}
+
+# Packages that an interrupted or failed installation has yet to start, one per line
+PENDING_FILE="${STAGING_DIR}/pending"
+
+is_pending() {
+    grep -qx "$1" "$PENDING_FILE" 2>/dev/null
+}
+
+# True if this script has to start a package. On an existing node those that have a container and did not change
+# are left as they are, running or stopped, except the two that dappnode cannot work without
+needs_start() {
+    local comp="$1" action="$1_ACTION"
+    [[ "${!action}" != "install" && "${!action}" != "update" ]] || return 0
+    is_existing_node || return 0
+    [ -n "$(containers_of "$comp")" ] || return 0
+    ! is_pending "$comp" || return 0
+    [[ "$comp" == "BIND" || "$comp" == "DAPPMANAGER" ]] && ! is_running "$comp"
+}
+
+# Packages that need the attention of the user, and why
+FAILED_PKGS=()
+
+start_package() {
+    local comp="$1" yml_file_var="$1_YML_FILE"
+    local recreate=""
+
+    # The container can be the problem, for example if its network was removed and created again
+    if [ -n "$(containers_of "$comp")" ] && ! is_running "$comp"; then
+        recreate=true
+    fi
+
+    log "Starting ${comp}..."
+    # Each package is started on its own: the others are not orphans
+    COMPOSE_IGNORE_ORPHANS=true docker compose -f "${!yml_file_var}" up -d ${recreate:+--force-recreate} 2>&1 | tee -a "$LOGFILE"
+}
+
 dappnode_core_start() {
     log "DAppNode starting..."
 
-    if [[ ${#DNCORE_COMPOSE_ARGS[@]} -eq 0 ]]; then
-        build_dncore_compose_args
-    fi
-    [[ ${#DNCORE_COMPOSE_ARGS[@]} -gt 0 ]] || die "No docker-compose-*.yml files found in ${DAPPNODE_CORE_DIR}"
+    local comp start reason
+    local pending=""
+    # The dappmanager needs bind, and the user needs a VPN to see the dappmanager
+    for comp in BIND DAPPMANAGER VPN WIREGUARD IPFS HTTPS WIFI NOTIFICATIONS PREMIUM; do
+        start="${comp}_START"
+        [[ "${!start-}" == "true" ]] || continue
+        if ! start_package "$comp"; then
+            reason="$(tail -n 1 "$LOGFILE")"
+            warn "${comp} did not start"
+            FAILED_PKGS+=("${comp} did not start: ${reason}")
+            pending="${pending}${comp}"$'\n'
+        fi
+    done
 
-    docker compose "${DNCORE_COMPOSE_ARGS[@]}" up -d 2>&1 | tee -a "$LOGFILE"
+    # The next run tries them again
+    if [ -n "$pending" ]; then
+        printf '%s' "$pending" >"$PENDING_FILE"
+    else
+        rm -f "$PENDING_FILE"
+    fi
     log "DAppNode started"
 
     # Add profile sourcing to user's shell configuration
@@ -1540,14 +1607,12 @@ main() {
     dappnode_core_load
     dappnode_core_place
 
-    # Build compose args now that compose files exist
-    build_dncore_compose_args
-
     # --- Start DAppNode ---
     if $IS_LINUX; then
         if [ ! -f "${DAPPNODE_DIR}/.firstboot" ]; then
             log "DAppNode installed"
             dappnode_core_start
+            check_core_running
             print_vpn_access_credentials
         fi
 
@@ -1565,7 +1630,14 @@ main() {
     if $IS_MACOS; then
         log "DAppNode installed"
         dappnode_core_start
+        check_core_running
         print_vpn_access_credentials
+    fi
+
+    if [[ ${#FAILED_PKGS[@]} -gt 0 ]]; then
+        error "DAppNode is installed, but some packages need attention. Run the installer again when it is solved:"
+        printf '  %s\n' "${FAILED_PKGS[@]}" | tee -a "$LOGFILE"
+        exit 3
     fi
 }
 
