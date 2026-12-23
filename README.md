@@ -197,7 +197,7 @@ A release is named after the core package version whose package versions it inst
 
 To rebuild the release of the current core version, for example after an installer fix, run **Pre-release** by hand with `rebuild`.
 
-The logic lives in Tropibot's `release-runner`, which the workflows run from the `dappnode/tropibot` image. It reads the APM contracts directly. `plan` only edits `.dappnode_profile` in the checkout, so it is safe to try locally and inspect with `git diff`:
+The logic lives in Tropibot's `release-runner`, which the workflows run from the `dappnode/tropibot` image. It reads published versions from the DApp Explorer subgraph and treats a subgraph that is behind the chain, or unreachable, as an error and not as "not published". `plan` only edits `.dappnode_profile` in the checkout, so it is safe to try locally and inspect with `git diff`:
 
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" dappnode/tropibot:v0.1.18 release-runner installer plan --workspace "$PWD"
