@@ -62,6 +62,9 @@ fi
 
 set -Eeuo pipefail
 
+# Any command that fails stops the script: say which one. In a subshell the error is reported by its parent
+trap '[ "$BASH_SUBSHELL" -ne 0 ] || die "Stopped at line $LINENO: $BASH_COMMAND"' ERR
+
 # Optional env inputs (avoid unbound-variable errors under `set -u`)
 : "${UPDATE:=false}"
 : "${STATIC_IP:=}"
@@ -329,6 +332,11 @@ print_vpn_access_credentials() {
     log "Import the configuration above into your VPN client of choice to access your DAppNode at http://my.dappnode"
 }
 
+# True on a node that is already running or has run dappnode, false on a new one
+is_existing_node() {
+    [ -n "$(docker ps -aq -f name=DAppNodeCore-)" ]
+}
+
 # Build docker compose "-f <file>" args from downloaded compose files.
 # This avoids depending on alias expansion or profile-generated strings.
 build_dncore_compose_args() {
@@ -366,7 +374,6 @@ fi
 DAPPNODE_CORE_DIR="${DAPPNODE_DIR}/DNCORE"
 LOGS_DIR="$DAPPNODE_DIR/logs"
 # Files
-CONTENT_HASH_FILE="${DAPPNODE_CORE_DIR}/packages-content-hash.csv"
 LOGFILE="${LOGS_DIR}/dappnode_install.log"
 DAPPNODE_PROFILE="${DAPPNODE_CORE_DIR}/.dappnode_profile"
 # Linux-only paths
@@ -455,8 +462,8 @@ normalize_ipfs_version_ref() {
             [[ "$attempt" -lt 24 ]] && sleep 5
         done
         if [[ -z "$manifest" ]]; then
-            error "Could not fetch IPFS manifest for ${comp} from: $manifest_url"
-            error "Provide ${comp}_VERSION as /ipfs/<cid>:<version> (example: /ipfs/Qm...:0.2.11)"
+            error "Could not fetch IPFS manifest for ${comp} from: $manifest_url" >&2
+            error "Provide ${comp}_VERSION as /ipfs/<cid>:<version> (example: /ipfs/Qm...:0.2.11)" >&2
             return 1
         fi
 
@@ -469,8 +476,8 @@ normalize_ipfs_version_ref() {
         )"
 
         if [[ -z "$inferred_version" || "$inferred_version" == "$manifest" ]]; then
-            error "Could not infer version for ${comp} from IPFS manifest: $manifest_url"
-            error "Provide ${comp}_VERSION as /ipfs/<cid>:<version>"
+            error "Could not infer version for ${comp} from IPFS manifest: $manifest_url" >&2
+            error "Provide ${comp}_VERSION as /ipfs/<cid>:<version>" >&2
             return 1
         fi
 
@@ -587,7 +594,6 @@ clean_for_update() {
     rm -f "${DAPPNODE_CORE_DIR}"/dappnode_package-*.json || true
     rm -f "${DAPPNODE_CORE_DIR}"/*.tar.xz || true
     rm -f "${DAPPNODE_CORE_DIR}"/*.txz || true
-    rm -f "${CONTENT_HASH_FILE}" || true
 }
 
 # Generic helper: returns 0 if a process is bound to the given port, 1 if not.
@@ -1005,11 +1011,16 @@ addSwap() {
         #RAM=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
         #SWAP=$(($RAM * 2))
         SWAP=8388608
-        fallocate -l "${SWAP}k" /swapfile
-        chmod 600 /swapfile
-        mkswap /swapfile
-        swapon /swapfile
-        echo '/swapfile none swap defaults 0 0' >>/etc/fstab
+        # Leave free space for the packages
+        if [ "$(df -Pk / | awk 'NR == 2 {print $4}')" -lt "$((SWAP + 12582912))" ]; then
+            warn "Less than 20 GB of free disk space. Swapfile not added."
+        elif fallocate -l "${SWAP}k" /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile; then
+            # A swapfile that does not work must never be in fstab
+            grep -q '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap defaults 0 0' >>/etc/fstab
+        else
+            rm -f /swapfile
+            warn "Could not add the swapfile. Continuing without swap."
+        fi
     else
         log 'Swap found. No changes made.'
     fi
@@ -1077,7 +1088,8 @@ dappnode_core_start() {
     sed_inplace '/return/d' "$DAPPNODE_PROFILE"
 
     # Download access_credentials script
-    [ -f "$DAPPNODE_ACCESS_CREDENTIALS" ] || download_file "${DAPPNODE_ACCESS_CREDENTIALS}" "${DAPPNODE_ACCESS_CREDENTIALS_URL}"
+    [ -f "$DAPPNODE_ACCESS_CREDENTIALS" ] || download_file "${DAPPNODE_ACCESS_CREDENTIALS}" "${DAPPNODE_ACCESS_CREDENTIALS_URL}" ||
+        warn "Could not download ${DAPPNODE_ACCESS_CREDENTIALS_URL}. The command dappnode_connect will not work"
 
     # Linux-only: clean up rc.local
     if $IS_LINUX; then
@@ -1090,33 +1102,19 @@ dappnode_core_start() {
     log "Execute dappnode_help to see a full list with commands available"
 }
 
-grabContentHashes() {
-    if [ ! -f "${CONTENT_HASH_FILE}" ]; then
-        local content_hash_pkgs=(geth besu nethermind erigon prysm teku lighthouse nimbus lodestar)
-        for comp in "${content_hash_pkgs[@]}"; do
-            CONTENT_HASH=$(download_stdout "https://github.com/dappnode/DAppNodePackage-${comp}/releases/latest/download/content-hash")
-            if [ -z "$CONTENT_HASH" ]; then
-                error "Failed to find content hash of ${comp}."
-                exit 1
-            fi
-            echo "${comp}.dnp.dappnode.eth,${CONTENT_HASH}" >>"${CONTENT_HASH_FILE}"
-        done
-    fi
-}
-
 # /sgx will only be installed on ISO's dappnode not on standalone script
 installSgx() {
     if [ -d "/usr/src/dappnode/iso/sgx" ]; then
         # from sgx_linux_x64_driver_2.5.0_2605efa.bin
-        /usr/src/dappnode/iso/sgx/sgx_linux_x64_driver.bin 2>&1 | tee -a "$LOGFILE"
-        /usr/src/dappnode/iso/sgx/enable_sgx 2>&1 | tee -a "$LOGFILE"
+        /usr/src/dappnode/iso/sgx/sgx_linux_x64_driver.bin 2>&1 | tee -a "$LOGFILE" || warn "Could not install the SGX driver"
+        /usr/src/dappnode/iso/sgx/enable_sgx 2>&1 | tee -a "$LOGFILE" || warn "Could not enable SGX"
     fi
 }
 
 # /extra_dpkg will only be installed on ISO's dappnode not on standalone script
 installExtraDpkg() {
     if [ -d "/usr/src/dappnode/iso/extra_dpkg" ]; then
-        dpkg -i /usr/src/dappnode/iso/extra_dpkg/*.deb 2>&1 | tee -a "$LOGFILE"
+        dpkg -i /usr/src/dappnode/iso/extra_dpkg/*.deb 2>&1 | tee -a "$LOGFILE" || warn "Could not install the extra packages"
     fi
 }
 
@@ -1170,7 +1168,8 @@ main() {
 
     # --- Linux-only setup steps ---
     if $IS_LINUX; then
-        if [[ "${MINIMAL}" != "true" && "${LITE}" != "true" ]]; then
+        # Only once: the user may have changed any of this later
+        if [[ "${MINIMAL}" != "true" && "${LITE}" != "true" ]] && ! is_existing_node; then
             log "Creating swap memory..."
             addSwap
 
@@ -1179,9 +1178,6 @@ main() {
 
             log "Installing extra packages..."
             installExtraDpkg
-
-            log "Grabbing latest content hashes..."
-            grabContentHashes
 
             if [ "$ARCH" == "amd64" ]; then
             log "Installing SGX modules..."

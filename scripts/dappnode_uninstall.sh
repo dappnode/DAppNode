@@ -108,7 +108,7 @@ uninstall() {
         shell_configs=(".zshrc" ".zprofile")
     else
         local user_name
-        user_name=$(grep 1000 /etc/passwd | cut -f 1 -d:)
+        user_name=$(awk -F: '$3 == 1000 {print $1; exit}' /etc/passwd)
         if [ -n "$user_name" ]; then
             user_home="/home/$user_name"
         else
