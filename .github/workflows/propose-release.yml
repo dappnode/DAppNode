@@ -20,6 +20,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Holds release-runner, which reads the chain and decides the versions.
+  TROPIBOT_IMAGE: dappnode/tropibot:v0.1.18
+
 jobs:
   propose:
     name: Propose release
@@ -36,13 +40,18 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v6
 
-      - uses: foundry-rs/foundry-toolchain@v1
-
+      # Runs as the runner user, with paths mounted where they are on the host, so the
+      # profile it edits and the outputs it writes land where the next steps expect them.
       - name: Read the versions of the on-chain core
         id: plan
         env:
           PR_BODY_FILE: ${{ runner.temp }}/pr-body.md
-        run: .github/scripts/installer-release.sh plan
+        run: |
+          output_dir="$(dirname "$GITHUB_OUTPUT")"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --volume "$PWD:$PWD" --volume "$RUNNER_TEMP:$RUNNER_TEMP" --volume "$output_dir:$output_dir" \
+            --workdir "$PWD" "$TROPIBOT_IMAGE" release-runner installer plan \
+            --workspace "$PWD" --pr-body "$PR_BODY_FILE" --github-output "$GITHUB_OUTPUT"
 
       # With nothing to change this closes a pull request that is no longer needed.
       - name: Create or update Pull Request
@@ -54,6 +63,6 @@ jobs:
           base: master
           add-paths: .dappnode_profile
           title: ${{ steps.plan.outputs.title }}
-          body-path: ${{ steps.plan.outputs.body_file }}
+          body-path: ${{ runner.temp }}/pr-body.md
           labels: automated
           delete-branch: true

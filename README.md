@@ -197,7 +197,11 @@ A release is named after the core package version whose package versions it inst
 
 To rebuild the release of the current core version, for example after an installer fix, run **Pre-release** by hand with `rebuild`.
 
-`.github/scripts/installer-release.sh` holds the logic and runs locally with `bash`, `jq`, `curl` and Foundry's `cast`: `PROFILE=/tmp/profile .github/scripts/installer-release.sh plan` works on a copy of the profile.
+The logic lives in Tropibot's `release-runner`, which the workflows run from the `dappnode/tropibot` image. It reads the APM contracts directly. `plan` only edits `.dappnode_profile` in the checkout, so it is safe to try locally and inspect with `git diff`:
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" dappnode/tropibot:v0.1.18 release-runner installer plan --workspace "$PWD"
+```
 
 The release will contain:
 

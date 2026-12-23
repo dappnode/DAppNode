@@ -21,6 +21,10 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+env:
+  # Holds release-runner, which reads the chain and checks the release.
+  TROPIBOT_IMAGE: dappnode/tropibot:v0.1.18
+
 jobs:
   resolve:
     name: Check the release
@@ -32,15 +36,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: foundry-rs/foundry-toolchain@v1
-
       # A manual run fails on a profile that does not match the on-chain core. A push
       # that does not match is skipped, so unrelated profile edits do not turn red.
       - name: Compare the profile with the on-chain core
         id: check
         env:
           STRICT: ${{ github.event_name == 'workflow_dispatch' }}
-        run: .github/scripts/installer-release.sh check
+        run: |
+          args=(installer check --workspace "$PWD" --github-output "$GITHUB_OUTPUT")
+          if [ "$STRICT" = "true" ]; then args+=(--strict); fi
+          output_dir="$(dirname "$GITHUB_OUTPUT")"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --volume "$PWD:$PWD" --volume "$output_dir:$output_dir" \
+            --workdir "$PWD" "$TROPIBOT_IMAGE" release-runner "${args[@]}"
 
       - name: Skip a core version that is already released
         id: decide
@@ -49,8 +57,12 @@ jobs:
           MATCHES: ${{ steps.check.outputs.release }}
           TAG: ${{ steps.check.outputs.tag }}
           REBUILD: ${{ inputs.rebuild || false }}
+          REASON: ${{ steps.check.outputs.reason }}
         run: |
           release="$MATCHES"
+          if [ "$release" != "true" ]; then
+            echo "::warning::No release: ${REASON}. Merge the proposed versions pull request."
+          fi
           if [ "$release" = "true" ] && [ "$REBUILD" != "true" ]; then
             if found="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .tag_name 2>&1)"; then
               echo "::notice::${TAG} is already released. Run this workflow by hand with rebuild to replace it."
@@ -201,11 +213,13 @@ jobs:
           SHASUM_DEBIAN_ATTENDED=$(sed "s#images/##g" SHASUM_DEBIAN_ATTENDED.txt)
           SHASUM_DEBIAN_UNATTENDED=$(sed "s#images/##g" SHASUM_DEBIAN_UNATTENDED.txt)
           SHASUM_UBUNTU_UNATTENDED=$(sed "s#images/##g" SHASUM_UBUNTU_UNATTENDED.txt)
+          VERSIONS_TABLE=$(docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:$PWD" --workdir "$PWD" \
+            "$TROPIBOT_IMAGE" release-runner installer table --workspace "$PWD")
           cat > CHANGELOG.md <<EOF
           # Versions
           | Package | Version |
           |---|---|
-          $(.github/scripts/installer-release.sh table)
+          $VERSIONS_TABLE
 
           # Changes
           Changes implemented in release ${{ needs.resolve.outputs.core }}
