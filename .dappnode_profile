@@ -7,15 +7,15 @@
 #   - `/ipfs/QmRe6...` -> indicates the ipfs hash used to download the content
 #   - `0.2.71` -> indicates the version. It must be the one uploaded to such IPFS hash
 
-export BIND_VERSION="${BIND_VERSION:-0.2.13}"
-export IPFS_VERSION="${IPFS_VERSION:-0.2.27}"
-export VPN_VERSION="${VPN_VERSION:-0.2.11}"
-export DAPPMANAGER_VERSION="${DAPPMANAGER_VERSION:-0.2.121}"
-export WIFI_VERSION="${WIFI_VERSION:-0.2.11}"
-export WIREGUARD_VERSION="${WIREGUARD_VERSION:-0.1.4}"
-export HTTPS_VERSION="${HTTPS:-0.2.2}"
-export NOTIFICATIONS_VERSION="/ipfs/QmW5CSZv8x8ZktiNodJ9P8M6ZSRNX93jmB8oU6RtGermBc"
-export PREMIUM_VERSION="/ipfs/QmUEmjt1yXLyGjnqf3BCiVenQtDhFwt4eMkx1sDemeEidM"
+export BIND_VERSION="${BIND_VERSION:-0.2.16}"
+export IPFS_VERSION="${IPFS_VERSION:-0.2.28}"
+export VPN_VERSION="${VPN_VERSION:-0.2.12}"
+export DAPPMANAGER_VERSION="${DAPPMANAGER_VERSION:-0.2.132}"
+export WIFI_VERSION="${WIFI_VERSION:-0.2.12}"
+export WIREGUARD_VERSION="${WIREGUARD_VERSION:-0.1.6}"
+export HTTPS_VERSION="${HTTPS:-0.2.5}"
+export NOTIFICATIONS_VERSION="/ipfs/QmNgZMd4Qz9Y4KNHfBNW8KWXcCoCaXhwyxyJ3Da82yJm5r"
+export PREMIUM_VERSION="/ipfs/QmXqqDqZ3qgcrWUAwBgvJuRQS88eKodcVsWw9jXw8hvb4e"
 
 export DAPPNODE_DIR="/usr/src/dappnode"
 export DAPPNODE_CORE_DIR="${DAPPNODE_DIR}/DNCORE"

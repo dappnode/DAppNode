@@ -1,108 +1,130 @@
-name: Release
+name: Pre-release
 
+# Builds the ISOs and creates the pre-release for a core version. The package versions
+# come from .dappnode_profile, which the Propose release workflow keeps in step with
+# the core on-chain.
+#
+# Runs when the profile changes on master. It does nothing unless the profile holds
+# exactly the versions of the latest core on-chain and that core has no release here.
+#
+# A custom release is a manual run with custom_tag, from any branch. It builds the
+# profile on that branch as it is, without comparing it with the chain.
 on:
+  push:
+    branches: [master]
+    paths: [.dappnode_profile]
   workflow_dispatch:
     inputs:
-      core:
-        description: "Version of the Core. Must be prefixed with v (e.g v0.2.47)"
-        required: true
-      dappmanager:
-        description: "Version of the Dappmanager. Only numbers"
-        required: true
-      wifi:
-        description: "Version of the WiFi Package. Only numbers"
-        required: true
-      bind:
-        description: "Version of the Bind Package. Only numbers"
-        required: true
-      ipfs:
-        description: "Version of the IPFS Package. Only numbers"
-        required: true
-      https:
-        description: "Version of the HTTPS Package. Only numbers"
-        required: true
-      wireguard:
-        description: "Version of the Wireguard Package. Only numbers"
-        required: true
-      vpn:
-        description: "Version of the OpenVPN Package. Only numbers"
-        required: true
-      notifications:
-        description: "IPFS hash of the Notifications Package. Must start with /ipfs/"
-        required: true
-      premium:
-        description: "IPFS hash of the Premium Package. Must start with /ipfs/"
-        required: true
+      rebuild:
+        description: "Replace the existing pre-release of this version, e.g. after an installer fix"
+        type: boolean
+        default: false
+      custom_tag:
+        description: "Custom release: build the profile of this branch as it is, under this tag, e.g. v0.3.31-test.1"
+        type: string
+        default: ""
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # Holds release-runner, which reads the chain and checks the release.
+  TROPIBOT_IMAGE: dappnode/tropibot:v0.1.18
 
 jobs:
-  set-versions:
-    name: Set versions and check regex
+  resolve:
+    name: Check the release
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/master' || inputs.custom_tag
     outputs:
-      bind: ${{ steps.set_outputs.outputs.bind }}
-      ipfs: ${{ steps.set_outputs.outputs.ipfs }}
-      dappmanager: ${{ steps.set_outputs.outputs.dappmanager }}
-      wifi: ${{ steps.set_outputs.outputs.wifi }}
-      wireguard: ${{ steps.set_outputs.outputs.wireguard }}
-      https: ${{ steps.set_outputs.outputs.https }}
-      vpn: ${{ steps.set_outputs.outputs.vpn }}
-      notifications: ${{ steps.set_outputs.outputs.notifications }}
-      premium: ${{ steps.set_outputs.outputs.premium }}
-      core: ${{ steps.set_outputs.outputs.core }}
+      release: ${{ steps.decide.outputs.release }}
+      core: ${{ steps.decide.outputs.tag }}
+      replace: ${{ steps.decide.outputs.replace }}
     steps:
-      - name: Check versions regex
+      - uses: actions/checkout@v4
+
+      # A manual run fails on a profile that does not match the on-chain core. A push
+      # that does not match is skipped, so unrelated profile edits do not turn red.
+      - name: Compare the profile with the on-chain core
+        id: check
+        if: ${{ !inputs.custom_tag }}
+        env:
+          STRICT: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
-          [[ "${{ github.event.inputs.bind }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "${{ github.event.inputs.ipfs }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "${{ github.event.inputs.dappmanager }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && \
-            [[ "${{ github.event.inputs.wifi }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "${{ github.event.inputs.wireguard }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "${{ github.event.inputs.https }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && \
-            [[ "${{ github.event.inputs.vpn }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "${{ github.event.inputs.core }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && \
-            [[ "${{ github.event.inputs.notifications }}" =~ ^/ipfs/.+$ ]] && [[ "${{ github.event.inputs.premium }}" =~ ^/ipfs/.+$ ]] || { echo "versions introduced in wrong format"; exit 1; }
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Set new versions
+          args=(installer check --workspace "$PWD" --github-output "$GITHUB_OUTPUT")
+          if [ "$STRICT" = "true" ]; then args+=(--strict); fi
+          output_dir="$(dirname "$GITHUB_OUTPUT")"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --volume "$PWD:$PWD" --volume "$output_dir:$output_dir" \
+            --workdir "$PWD" "$TROPIBOT_IMAGE" release-runner "${args[@]}"
+
+      - name: Decide what to release
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MATCHES: ${{ steps.check.outputs.release }}
+          CORE_TAG: ${{ steps.check.outputs.tag }}
+          REASON: ${{ steps.check.outputs.reason }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+          REBUILD: ${{ inputs.rebuild || false }}
         run: |
-          sed -i -e "/BIND_VERSION/s/[0-9]*\.[0-9]*\.[0-9]*/"${{ github.event.inputs.bind }}"/" .dappnode_profile
-          sed -i -e "/IPFS_VERSION/s/[0-9]*\.[0-9]*\.[0-9]*/"${{ github.event.inputs.ipfs }}"/" .dappnode_profile
-          sed -i -e "/VPN_VERSION/s/[0-9]*\.[0-9]*\.[0-9]*/"${{ github.event.inputs.vpn }}"/" .dappnode_profile
-          sed -i -e "/DAPPMANAGER_VERSION/s/[0-9]*\.[0-9]*\.[0-9]*/"${{ github.event.inputs.dappmanager }}"/" .dappnode_profile
-          sed -i -e "/WIFI_VERSION/s/[0-9]*\.[0-9]*\.[0-9]*/"${{ github.event.inputs.wifi }}"/" .dappnode_profile
-          sed -i -e "/WIREGUARD_VERSION/s/[0-9]*\.[0-9]*\.[0-9]*/"${{ github.event.inputs.wireguard }}"/" .dappnode_profile
-          sed -i -e "/HTTPS_VERSION/s/[0-9]*\.[0-9]*\.[0-9]*/${{ github.event.inputs.https }}/" .dappnode_profile
-          sed -i -e "s|^export NOTIFICATIONS_VERSION=.*|export NOTIFICATIONS_VERSION=\"${{ github.event.inputs.notifications }}\"|" .dappnode_profile
-          sed -i -e "s|^export PREMIUM_VERSION=.*|export PREMIUM_VERSION=\"${{ github.event.inputs.premium }}\"|" .dappnode_profile
-          cat .dappnode_profile
-      - name: Create dappnode_profile.sh
-        run: cp .dappnode_profile dappnode_profile.sh
-      - name: Upload dappnode_profile.sh
-        uses: actions/upload-artifact@v4
-        with:
-          name: dappnode_profile
-          path: dappnode_profile.sh
-      - name: Set outputs
-        id: set_outputs
-        run: |
-          echo "core=${{ github.event.inputs.core }}" >> $GITHUB_OUTPUT
-          echo "bind=${{ github.event.inputs.bind }}" >> $GITHUB_OUTPUT
-          echo "ipfs=${{ github.event.inputs.ipfs }}" >> $GITHUB_OUTPUT
-          echo "dappmanager=${{ github.event.inputs.dappmanager }}" >> $GITHUB_OUTPUT
-          echo "wifi=${{ github.event.inputs.wifi }}" >> $GITHUB_OUTPUT
-          echo "wireguard=${{ github.event.inputs.wireguard }}" >> $GITHUB_OUTPUT
-          echo "https=${{ github.event.inputs.https }}" >> $GITHUB_OUTPUT
-          echo "vpn=${{ github.event.inputs.vpn }}" >> $GITHUB_OUTPUT
-          echo "notifications=${{ github.event.inputs.notifications }}" >> $GITHUB_OUTPUT
-          echo "premium=${{ github.event.inputs.premium }}" >> $GITHUB_OUTPUT
+          if [ -n "$CUSTOM_TAG" ]; then
+            # A plain vX.Y.Z is the name of the release that matches that core on-chain.
+            if ! [[ "$CUSTOM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z][0-9A-Za-z.-]*$ ]]; then
+              echo "::error::custom_tag must be a version with a suffix, like v0.3.31-test.1. A plain vX.Y.Z is kept for the release that matches that core on-chain."
+              exit 1
+            fi
+            for name in BIND IPFS VPN DAPPMANAGER WIFI HTTPS WIREGUARD NOTIFICATIONS PREMIUM; do
+              if ! grep -Eq "^export ${name}_VERSION=\"[^\"]+\"" .dappnode_profile; then
+                echo "::error::.dappnode_profile does not set ${name}_VERSION."
+                exit 1
+              fi
+            done
+            tag="$CUSTOM_TAG"
+            release=true
+          else
+            tag="$CORE_TAG"
+            release="$MATCHES"
+            if [ "$release" != "true" ]; then
+              echo "::warning::No release: ${REASON}. Merge the proposed versions pull request."
+            fi
+          fi
+
+          replace=false
+          if [ "$release" = "true" ]; then
+            if prerelease="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq .prerelease 2>&1)"; then
+              if [ "$REBUILD" != "true" ] && [ -n "$CUSTOM_TAG" ]; then
+                echo "::error::${tag} is already released. Choose another custom_tag, or tick rebuild to replace it."
+                exit 1
+              elif [ "$REBUILD" != "true" ]; then
+                echo "::notice::${tag} is already released. Run this workflow by hand with rebuild to replace it."
+                release=false
+              elif [ "$prerelease" != "true" ]; then
+                # Replacing it would turn the release that installs use back into a pre-release.
+                echo "::error::${tag} is no longer a pre-release, so it is not replaced. Publish the fix as a custom release, like ${tag%%-*}-fix.1, and promote that."
+                exit 1
+              else
+                replace=true
+              fi
+            elif ! grep -q "HTTP 404" <<<"$prerelease"; then
+              echo "::error::Could not check whether ${tag} is already released: ${prerelease}"
+              exit 1
+            fi
+          fi
+          {
+            echo "release=${release}"
+            echo "tag=${tag}"
+            echo "replace=${replace}"
+          } >>"$GITHUB_OUTPUT"
 
   build-debian-attended:
     name: Build Debian attended ISO
     runs-on: ubuntu-latest
-    needs: set-versions
+    needs: resolve
+    if: needs.resolve.outputs.release == 'true'
     steps:
       - uses: actions/checkout@v4
-      - name: Download dappnode_profile
-        uses: actions/download-artifact@v4
-        with:
-          name: dappnode_profile
-      - name: Rename dappnode_profile.sh to .dappnode_profile
-        run: mv dappnode_profile.sh .dappnode_profile
       - name: Build Debian attended
         run: |
           export BASE_OS=debian
@@ -112,7 +134,7 @@ jobs:
         run: |
           file=$(ls images/Dappnode-debian-*.iso)
           filename=$(basename "$file")
-          core_filename="Dappnode-${{ needs.set-versions.outputs.core }}-debian-${filename#Dappnode-debian-}"
+          core_filename="Dappnode-${{ needs.resolve.outputs.core }}-debian-${filename#Dappnode-debian-}"
           attended_filename="${core_filename/%.iso/-attended.iso}"
           sudo cp "$file" "images/$attended_filename"
       - name: Upload Debian attended ISO
@@ -133,15 +155,10 @@ jobs:
   build-debian-unattended:
     name: Build Debian unattended ISO
     runs-on: ubuntu-latest
-    needs: set-versions
+    needs: resolve
+    if: needs.resolve.outputs.release == 'true'
     steps:
       - uses: actions/checkout@v4
-      - name: Download dappnode_profile
-        uses: actions/download-artifact@v4
-        with:
-          name: dappnode_profile
-      - name: Rename dappnode_profile.sh to .dappnode_profile
-        run: mv dappnode_profile.sh .dappnode_profile
       - name: Build Debian unattended
         run: |
           export BASE_OS=debian
@@ -152,7 +169,7 @@ jobs:
         run: |
           file=$(ls images/Dappnode-debian-*.iso)
           filename=$(basename "$file")
-          core_filename="Dappnode-${{ needs.set-versions.outputs.core }}-debian-${filename#Dappnode-debian-}"
+          core_filename="Dappnode-${{ needs.resolve.outputs.core }}-debian-${filename#Dappnode-debian-}"
           unattended_filename="${core_filename/%.iso/-unattended.iso}"
           sudo cp "$file" "images/$unattended_filename"
       - name: Upload Debian unattended ISO
@@ -173,15 +190,10 @@ jobs:
   build-ubuntu-unattended:
     name: Build Ubuntu unattended ISO
     runs-on: ubuntu-latest
-    needs: set-versions
+    needs: resolve
+    if: needs.resolve.outputs.release == 'true'
     steps:
       - uses: actions/checkout@v4
-      - name: Download dappnode_profile
-        uses: actions/download-artifact@v4
-        with:
-          name: dappnode_profile
-      - name: Rename dappnode_profile.sh to .dappnode_profile
-        run: mv dappnode_profile.sh .dappnode_profile
       - name: Build Ubuntu unattended
         run: |
           export BASE_OS=ubuntu
@@ -191,7 +203,7 @@ jobs:
         run: |
           file=$(ls images/Dappnode-ubuntu-*.iso)
           filename=$(basename "$file")
-          core_filename="Dappnode-${{ needs.set-versions.outputs.core }}-ubuntu-${filename#Dappnode-ubuntu-}"
+          core_filename="Dappnode-${{ needs.resolve.outputs.core }}-ubuntu-${filename#Dappnode-ubuntu-}"
           unattended_filename="${core_filename/%.iso/-unattended.iso}"
           sudo cp "$file" "images/$unattended_filename"
       - name: Get SHA-256 Ubuntu unattended
@@ -218,7 +230,7 @@ jobs:
     name: Combine, release, and upload
     runs-on: ubuntu-latest
     needs:
-      - set-versions
+      - resolve
       - build-debian-attended
       - build-debian-unattended
       - build-ubuntu-unattended
@@ -236,23 +248,87 @@ jobs:
           mv artifacts/debian-attended-sha/* .
           mv artifacts/debian-unattended-sha/* .
           mv artifacts/ubuntu-unattended-sha/* .
-          mv artifacts/dappnode_profile/* .
+          cp .dappnode_profile dappnode_profile.sh
       - name: Write release content
+        env:
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
         run: |
-          SHASUM_DEBIAN_ATTENDED=$(cat SHASUM_DEBIAN_ATTENDED.txt)
-          SHASUM_DEBIAN_UNATTENDED=$(cat SHASUM_DEBIAN_UNATTENDED.txt)
-          SHASUM_UBUNTU_UNATTENDED=$(cat SHASUM_UBUNTU_UNATTENDED.txt)
-          echo -en "# Versions\n|  Package  | Version  |\n|---|---|\nbind.dnp.dappnode.eth|${{ needs.set-versions.outputs.bind }}|\n|ipfs.dnp.dappnode.eth|${{ needs.set-versions.outputs.ipfs }}|\n|vpn.dnp.dappnode.eth |${{ needs.set-versions.outputs.vpn }}|\n|dappmanager.dnp.dappnode.eth|${{ needs.set-versions.outputs.dappmanager }}|\n|wifi.dnp.dappnode.eth|${{ needs.set-versions.outputs.wifi }}|\n|https.dnp.dappnode.eth|${{ needs.set-versions.outputs.https }}|\n|wireguard.dnp.dappnode.eth|${{ needs.set-versions.outputs.wireguard }}|\n|notifications.dnp.dappnode.eth|${{ needs.set-versions.outputs.notifications }}|\n|premium.dnp.dappnode.eth|${{ needs.set-versions.outputs.premium }}|\n# Changes\nChanges implemented in release ${{ needs.set-versions.outputs.core }}\n# Debian Attended version\nInstall and customize DAppNode using the attended ISO: **DAppNode-${{ needs.set-versions.outputs.core }}-debian-bookworm-amd64.iso**\n\n## ISO SHA-256 Checksum\n```\nshasum -a 256 DAppNode-${{ needs.set-versions.outputs.core }}-debian-bookworm-amd64.iso\n$SHASUM_DEBIAN_ATTENDED\n```\n# Debian Unattended version\nInstall DAppNode easily using the unattended ISO: **DAppNode-${{ needs.set-versions.outputs.core }}-debian-bookworm-amd64-unattended.iso**\nDo a reboot right after the installation\n:warning: **Warning**: This ISO will install Dappnode automatically, deleting all existing partitions on the disk\n\n## ISO SHA-256 Checksum\n```\nshasum -a 256 DAppNode-${{ needs.set-versions.outputs.core }}-debian-bookworm-amd64-unattended.iso\n$SHASUM_DEBIAN_UNATTENDED\n```\n# Ubuntu Unattended version\nInstall DAppNode easily using the unattended ISO: **DAppNode-${{ needs.set-versions.outputs.core }}-ubuntu-bookworm-amd64-unattended.iso**\n\n## ISO SHA-256 Checksum\n```\nshasum -a 256 DAppNode-${{ needs.set-versions.outputs.core }}-ubuntu-bookworm-amd64-unattended.iso\n$SHASUM_UBUNTU_UNATTENDED\n```\nUploaded at https://ubuntu.iso.dappnode.io\n# DAppNode for Raspberry Pi 4 64bit\n[Instructions](https://github.com/dappnode/DAppNode/wiki/DAppNodeARM-Installation-Guide)\n\ndefault login data:\n - **__user__**: dappnode\n - **__password__**: dappnodepi" > CHANGELOG.md
+          DEBIAN_ATTENDED_ISO=$(basename "$(find images/ -type f -name '*-debian-*-attended.iso' -print -quit)")
+          DEBIAN_UNATTENDED_ISO=$(basename "$(find images/ -type f -name '*-debian-*-unattended.iso' -print -quit)")
+          UBUNTU_UNATTENDED_ISO=$(basename "$(awk '{print $2}' SHASUM_UBUNTU_UNATTENDED.txt)")
+          SHASUM_DEBIAN_ATTENDED=$(sed "s#images/##g" SHASUM_DEBIAN_ATTENDED.txt)
+          SHASUM_DEBIAN_UNATTENDED=$(sed "s#images/##g" SHASUM_DEBIAN_UNATTENDED.txt)
+          SHASUM_UBUNTU_UNATTENDED=$(sed "s#images/##g" SHASUM_UBUNTU_UNATTENDED.txt)
+          VERSIONS_TABLE=$(docker run --rm --user "$(id -u):$(id -g)" --volume "$PWD:$PWD" --workdir "$PWD" \
+            "$TROPIBOT_IMAGE" release-runner installer table --workspace "$PWD")
+          CUSTOM_NOTE=""
+          if [ -n "$CUSTOM_TAG" ]; then
+            CUSTOM_NOTE=$(printf '> [!WARNING]\n> Custom build from `%s`. Its package versions were chosen by hand and were not compared with the core on-chain.\n' "$GITHUB_REF_NAME")
+          fi
+          cat > CHANGELOG.md <<EOF
+          $CUSTOM_NOTE
+
+          # Versions
+          | Package | Version |
+          |---|---|
+          $VERSIONS_TABLE
+
+          # Changes
+          Changes implemented in release ${{ needs.resolve.outputs.core }}
+
+          # Debian Attended version
+          Install and customize DAppNode using the attended ISO: **$DEBIAN_ATTENDED_ISO**
+
+          ## ISO SHA-256 Checksum
+
+              shasum -a 256 $DEBIAN_ATTENDED_ISO
+              $SHASUM_DEBIAN_ATTENDED
+
+          # Debian Unattended version
+          Install DAppNode easily using the unattended ISO: **$DEBIAN_UNATTENDED_ISO**
+          Do a reboot right after the installation
+          :warning: **Warning**: This ISO will install Dappnode automatically, deleting all existing partitions on the disk
+
+          ## ISO SHA-256 Checksum
+
+              shasum -a 256 $DEBIAN_UNATTENDED_ISO
+              $SHASUM_DEBIAN_UNATTENDED
+
+          # Ubuntu Unattended version
+          Install DAppNode easily using the unattended ISO: **$UBUNTU_UNATTENDED_ISO**
+
+          ## ISO SHA-256 Checksum
+
+              shasum -a 256 $UBUNTU_UNATTENDED_ISO
+              $SHASUM_UBUNTU_UNATTENDED
+
+          Uploaded at https://ubuntu.iso.dappnode.io
+
+          # DAppNode for Raspberry Pi 4 64bit
+          [Instructions](https://github.com/dappnode/DAppNode/wiki/DAppNodeARM-Installation-Guide)
+
+          default login data:
+           - **__user__**: dappnode
+           - **__password__**: dappnodepi
+          EOF
           cat CHANGELOG.md
       - name: Print images directory
         run: |
           echo "Images directory content:"
           ls -lrt images/
-      - name: Create release
+      # The tag goes with it, so the new one points at the commit that was built.
+      - name: Remove the pre-release being replaced
+        if: needs.resolve.outputs.replace == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.core }}
+        run: gh release delete "$TAG" --cleanup-tag --yes
+      - name: Create pre-release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.set-versions.outputs.core }}
-          prerelease: false
+          tag_name: ${{ needs.resolve.outputs.core }}
+          target_commitish: ${{ github.sha }}
+          prerelease: true
           files: |
             ./images/Dappnode-*-debian-*-attended.iso
             ./images/Dappnode-*-debian-*-unattended.iso
