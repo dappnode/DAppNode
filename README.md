@@ -188,10 +188,26 @@ sudo wget -O - https://installer.dappnode.io | sudo UPDATE=true bash
 
 ## Releases
 
-Create releases manually with Github actions, the Github action to run is: **Pre-release**. The requirements are:
+A release is named after the core package version whose package versions it installs. Those versions live in `.dappnode_profile` and come from the chain, not from typed inputs:
 
-- Introduce the core packages versions
-- There must exist the corresponding core package release for the specified version
+1. **Propose release** runs when Tropibot reports a core release confirmed on-chain, and once a day as a fallback. It opens or rewrites the pull request `auto/update-core-versions`, which sets the profile to the versions the latest on-chain core pins, plus the latest on-chain `https` package.
+2. The install test and the ISO end-to-end tests run on that pull request with those versions.
+3. Merging it is the approval. **Pre-release** then builds the ISOs and creates the pre-release `vX.Y.Z` for that core version. It does nothing if the profile does not match the on-chain core, or if that core version is already released here.
+4. A maintainer promotes the pre-release to latest. That is what `installer.dappnode.io` serves, both to new installs and to nodes repairing themselves.
+
+To rebuild the release of the current core version, for example after an installer fix, run **Pre-release** by hand with `rebuild`. It replaces a pre-release only. Once a release has been promoted, publish the fix as a custom release and promote that.
+
+For a custom release, with versions you choose:
+
+1. Edit `.dappnode_profile` on a branch. A value is a version, or `/ipfs/<hash>:<version>` to install from IPFS.
+2. Run **Pre-release** by hand from that branch with `custom_tag`, for example `v0.3.31-test.1`. The tag needs a suffix, because a plain `vX.Y.Z` is the name of the release that matches that core on-chain.
+3. It builds the profile as it is, without comparing it with the chain, and creates a pre-release whose notes say it is a custom build.
+
+The logic lives in Tropibot's `release-runner`, which the workflows run from the `dappnode/tropibot` image. It reads published versions from the DApp Explorer subgraph and treats a subgraph that is behind the chain, or unreachable, as an error and not as "not published". `plan` only edits `.dappnode_profile` in the checkout, so it is safe to try locally and inspect with `git diff`:
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" dappnode/tropibot:v0.1.18 release-runner installer plan --workspace "$PWD"
+```
 
 The release will contain:
 
