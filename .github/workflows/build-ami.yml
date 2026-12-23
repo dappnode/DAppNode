@@ -1,11 +1,13 @@
 name: Build AMI
 
-# Builds the AWS image of a Dappnode release. The image carries that release's
-# installer and core packages and installs Dappnode on the first boot of an instance.
+# Builds the AWS image of a Dappnode release and adds it to the Dappnode product in
+# AWS Marketplace as a new version. The image carries that release's installer and
+# core packages and installs Dappnode on the first boot of an instance.
 #
 # Runs when a release becomes the latest one: a maintainer promotes a pre-release, or
 # publishes a release that is not a pre-release. A pre-release gets no image by
-# itself. To build one for any published release, run this workflow by hand.
+# itself. To build one for any published release, run this workflow by hand; a run by
+# hand leaves AWS Marketplace alone unless asked otherwise.
 on:
   release:
     types: [released]
@@ -15,6 +17,11 @@ on:
         description: "Release to build the image of, e.g. v0.3.31. It must be published"
         type: string
         required: true
+      marketplace:
+        description: "AWS Marketplace: publish adds the image as a new public version, validate only asks AWS whether it would accept it"
+        type: choice
+        options: [skip, validate, publish]
+        default: skip
 
 # Two builds of one release would only produce the same image twice.
 concurrency:
@@ -34,6 +41,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    outputs:
+      ami_id: ${{ steps.build.outputs.ami_id }}
     steps:
       - uses: actions/checkout@v6
 
@@ -46,9 +55,42 @@ jobs:
       # The build script that runs on the instance comes from this commit. The
       # installer, the profile and the packages come from the release.
       - name: Build the image
+        id: build
         env:
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
           SCRIPT_REF: ${{ github.sha }}
           INFRA_ARN: ${{ secrets.IMAGE_BUILDER_INFRA_ARN }}
           DIST_ARN: ${{ secrets.IMAGE_BUILDER_DIST_ARN }}
         run: .github/scripts/build-ami.sh
+
+  # A version cannot be deleted from AWS Marketplace, and every subscriber of the
+  # product is mailed about a new one, so only a release that became the latest one
+  # is published without being asked.
+  publish-marketplace:
+    name: Publish to AWS Marketplace
+    needs: build-ami
+    if: github.event_name == 'release' || inputs.marketplace != 'skip'
+    runs-on: ubuntu-latest
+    # The AWS session lasts one hour. AWS can take longer than that to scan the
+    # image; the script then stops waiting and says where the result will be.
+    timeout-minutes: 60
+    environment: ami
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.IMAGE_BUILDER_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Add the image as a new version
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          AMI_ID: ${{ needs.build-ami.outputs.ami_id }}
+          PRODUCT_ID: ${{ vars.MARKETPLACE_PRODUCT_ID }}
+          INTENT: ${{ inputs.marketplace == 'validate' && 'VALIDATE' || 'APPLY' }}
+        run: .github/scripts/publish-ami-marketplace.sh

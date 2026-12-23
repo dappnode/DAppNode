@@ -229,8 +229,19 @@ Dappnode is not installed in the image, because an install creates keys and cred
 - `scripts/dappnode_ami_build.sh` runs on the build instance and prepares the image.
 - `ami/component.yml` is the Image Builder component that fetches and runs that script. After changing it, raise `COMPONENT_VERSION` in `.github/scripts/build-ami.sh`.
 - `.github/scripts/build-ami.sh` starts the build and waits for it. It also runs locally, with AWS credentials, `AWS_REGION`, `TAG`, `SCRIPT_REF`, `INFRA_ARN` and `DIST_ARN` in the environment.
+- `.github/scripts/publish-ami-marketplace.sh` adds the image to AWS Marketplace. It also runs locally, with AWS credentials, `TAG`, `AMI_ID` and `PRODUCT_ID` in the environment; `INTENT=VALIDATE` only asks AWS whether it would accept the version.
 
-The workflow needs the secrets `IMAGE_BUILDER_ROLE_ARN`, `IMAGE_BUILDER_INFRA_ARN` and `IMAGE_BUILDER_DIST_ARN`. The role is assumed through GitHub's OIDC provider from the `ami` environment. Which regions get the image, its name and who may launch it are set in the distribution configuration in AWS.
+The workflow needs the secrets `IMAGE_BUILDER_ROLE_ARN`, `IMAGE_BUILDER_INFRA_ARN` and `IMAGE_BUILDER_DIST_ARN`, and the variable `MARKETPLACE_PRODUCT_ID`. The role is assumed through GitHub's OIDC provider from the `ami` environment. Which regions get the image, its name and who may launch it are set in the distribution configuration in AWS.
+
+### AWS Marketplace
+
+After the build, the same workflow adds the image to the Dappnode product in AWS Marketplace as a new version, named after the release, for example `Dappnode v0.3.31`. AWS copies and scans the image before the version goes public, which takes from a few minutes to a few hours; the job waits up to 50 minutes and then points to the Marketplace Management Portal for the result. Subscribers of the product get an email about every new version, and a version can be restricted later but not deleted. Older versions stay as they are.
+
+The usage instructions, the recommended instance type, the security group and the operating system of the new version are copied from the newest public version of the product. To change them, edit that version in the Marketplace Management Portal; the next release picks the change up.
+
+A run by hand does not touch AWS Marketplace unless its `marketplace` input says so: `validate` asks AWS whether it would accept the image and publishes nothing, `publish` adds the version.
+
+The role needs `aws-marketplace:DescribeEntity`, `aws-marketplace:StartChangeSet` and `aws-marketplace:DescribeChangeSet` on the product, and `iam:PassRole` on `AWSMarketplaceAssetIngestion`, the role AWS Marketplace assumes to read the image.
 
 ## Testing with artifacts
 
