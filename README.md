@@ -159,15 +159,17 @@ DAppNode could be also installed on a host machine with an OS already running on
 Before installing DAppNode with the script option, make sure you fulfill the requirements by running the following script:
 
 ```bash
-sudo wget -O - https://prerequisites.dappnode.io | sudo bash
+curl -fsSL https://prerequisites.dappnode.io -o dappnode_install_pre.sh && sudo bash dappnode_install_pre.sh
 ```
+
+If `curl` is not available, install it first with `sudo apt-get update && sudo apt-get install -y curl`.
 
 **2. Script installation**
 
 Once you make sure you have the requirements, install DAPpNode with the installation script:
 
 ```bash
-sudo wget -O - https://installer.dappnode.io | sudo bash
+curl -fsSL https://installer.dappnode.io -o dappnode_install.sh && sudo bash dappnode_install.sh
 ```
 
 **3. Uninstall DAppNode**
@@ -175,7 +177,7 @@ sudo wget -O - https://installer.dappnode.io | sudo bash
 Uninstall DAppNode from your host machine by running the following command:
 
 ```bash
-wget -qO - https://uninstaller.dappnode.io | sudo bash
+curl -fsSL https://uninstaller.dappnode.io -o dappnode_uninstall.sh && sudo bash dappnode_uninstall.sh
 ```
 
 **4. Update DAppNode from scripts**
@@ -183,7 +185,7 @@ wget -qO - https://uninstaller.dappnode.io | sudo bash
 To update DAppNode to the latest version using script:
 
 ```bash
-sudo wget -O - https://installer.dappnode.io | sudo UPDATE=true bash
+curl -fsSL https://installer.dappnode.io -o dappnode_install.sh && sudo UPDATE=true bash dappnode_install.sh
 ```
 
 ## Releases
