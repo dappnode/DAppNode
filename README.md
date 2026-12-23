@@ -178,13 +178,15 @@ Uninstall DAppNode from your host machine by running the following command:
 wget -qO - https://uninstaller.dappnode.io | sudo bash
 ```
 
-**4. Update DAppNode from scripts**
+**4. Repair or update DAppNode from scripts**
 
-To update DAppNode to the latest version using script:
+To repair the core packages of a DAppNode that is already installed, and update the dappmanager if there is a newer version:
 
 ```bash
 sudo wget -O - https://installer.dappnode.io | sudo UPDATE=true bash
 ```
+
+The other packages that are installed are not changed, and all of them keep their settings. Update them from the UI. Without `UPDATE=true` the versions do not change.
 
 ## Releases
 
