@@ -188,10 +188,16 @@ sudo wget -O - https://installer.dappnode.io | sudo UPDATE=true bash
 
 ## Releases
 
-Create releases manually with Github actions, the Github action to run is: **Pre-release**. The requirements are:
+A release is named after the core package version whose package versions it installs. Those versions live in `.dappnode_profile` and come from the chain, not from typed inputs:
 
-- Introduce the core packages versions
-- There must exist the corresponding core package release for the specified version
+1. **Propose release** runs when Tropibot reports a core release confirmed on-chain, and once a day as a fallback. It opens or rewrites the pull request `auto/update-core-versions`, which sets the profile to the versions the latest on-chain core pins, plus the latest on-chain `https` package.
+2. The install test and the ISO end-to-end tests run on that pull request with those versions.
+3. Merging it is the approval. **Pre-release** then builds the ISOs and creates the pre-release `vX.Y.Z` for that core version. It does nothing if the profile does not match the on-chain core, or if that core version is already released here.
+4. A maintainer promotes the pre-release to latest. That is what `installer.dappnode.io` serves, both to new installs and to nodes repairing themselves.
+
+To rebuild the release of the current core version, for example after an installer fix, run **Pre-release** by hand with `rebuild`.
+
+`.github/scripts/installer-release.sh` holds the logic and runs locally with `bash`, `jq`, `curl` and Foundry's `cast`: `PROFILE=/tmp/profile .github/scripts/installer-release.sh plan` works on a copy of the profile.
 
 The release will contain:
 

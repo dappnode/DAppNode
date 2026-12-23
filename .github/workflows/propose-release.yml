@@ -1,0 +1,59 @@
+name: Propose release
+
+# Keeps one pull request, from the branch auto/update-core-versions, that sets the
+# package versions in .dappnode_profile to those of the latest core published on-chain.
+# The install test and the ISO end-to-end tests run on it with those versions. Merging
+# it is the approval to release: the Pre-release workflow builds what lands on master.
+on:
+  # Sent by Tropibot when a core release is confirmed on-chain.
+  repository_dispatch:
+    types: [tropibot-core-released]
+  # Catches a core release whose event was missed.
+  schedule:
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: propose-release
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  propose:
+    name: Propose release
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/master'
+    steps:
+      # A pull request opened with the default token would not start the tests.
+      - uses: actions/create-github-app-token@v1
+        id: app-token
+        with:
+          app-id: ${{ vars.TROPI_APP_ID }}
+          private-key: ${{ secrets.TROPI_APP_PRIVATE_KEY }}
+
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Read the versions of the on-chain core
+        id: plan
+        env:
+          PR_BODY_FILE: ${{ runner.temp }}/pr-body.md
+        run: .github/scripts/installer-release.sh plan
+
+      # With nothing to change this closes a pull request that is no longer needed.
+      - name: Create or update Pull Request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          commit-message: ${{ steps.plan.outputs.title }}
+          branch: auto/update-core-versions
+          base: master
+          add-paths: .dappnode_profile
+          title: ${{ steps.plan.outputs.title }}
+          body-path: ${{ steps.plan.outputs.body_file }}
+          labels: automated
+          delete-branch: true
