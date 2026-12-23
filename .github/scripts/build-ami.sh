@@ -151,6 +151,8 @@ amis="$(jq -r '[.outputResources.amis[] | "\(.image) (\(.region))"] | join(", ")
 log "Built ${amis}"
 
 output amis "$amis"
+# The copy in this region, which is the one that can go to AWS Marketplace.
+output ami_id "$(jq -r --arg region "$AWS_REGION" 'first(.outputResources.amis[] | select(.region == $region) | .image) // empty' <<<"$image")"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     {
         echo "## AMI of Dappnode ${TAG}"
