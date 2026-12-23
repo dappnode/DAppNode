@@ -7,11 +7,8 @@ sed '1,/^\#\!ISOBUILD/!d' /usr/src/app/.dappnode_profile >/tmp/vars.sh
 source /tmp/vars.sh
 
 DAPPNODE_CORE_DIR="/images"
-DAPPNODE_HASH_FILE="${DAPPNODE_CORE_DIR}/packages-content-hash.csv"
-CONTENT_HASH_PKGS=(besu geth nethermind erigon prysm teku lighthouse lodestar nimbus)
 IPFS_ENDPOINT=${IPFS_ENDPOINT:-"http://ipfs.io"}
 
-SWGET="wget -q -O-"
 WGET="wget"
 
 components=(BIND IPFS WIREGUARD DAPPMANAGER WIFI HTTPS)
@@ -47,24 +44,8 @@ dappnode_core_download() {
     done
 }
 
-grabContentHashes() {
-    rm -f $DAPPNODE_HASH_FILE
-    for comp in "${CONTENT_HASH_PKGS[@]}"; do
-        echo "Grabbing ${comp}"
-        CONTENT_HASH=$(eval "${SWGET}" https://github.com/dappnode/DAppNodePackage-"${comp}"/releases/latest/download/content-hash)
-        if [ -z "$CONTENT_HASH" ]; then
-            echo "ERROR! Failed to find content hash of ${comp}."
-            exit 1
-        fi
-        echo "${comp}.dnp.dappnode.eth,${CONTENT_HASH}" >>${DAPPNODE_HASH_FILE}
-    done
-}
-
 echo -e "\e[32mDownloading DAppNode Core...\e[0m"
 dappnode_core_download
-
-echo -e "\e[32mGrabbing latest content hashes...\e[0m"
-grabContentHashes
 
 mkdir -p /usr/src/app/dappnode/DNCORE
 
@@ -72,5 +53,4 @@ echo -e "\e[32mCopying files...\e[0m"
 cp /images/*.txz /usr/src/app/dappnode/DNCORE
 cp /images/*.yml /usr/src/app/dappnode/DNCORE
 cp /images/*.json /usr/src/app/dappnode/DNCORE
-cp ${DAPPNODE_HASH_FILE} /usr/src/app/dappnode/DNCORE
 cp /usr/src/app/.dappnode_profile /usr/src/app/dappnode/DNCORE
