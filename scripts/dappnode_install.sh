@@ -85,7 +85,7 @@ usage() {
 Usage: dappnode_install.sh [options]
 
 Options:
-  --update                      Clean existing downloaded artifacts before installing (equivalent: UPDATE=true)
+  --update                      Update the dappmanager if there is a newer version (equivalent: UPDATE=true)
   --static-ip <ipv4>            Set a static IP (equivalent: STATIC_IP=...)
   --local-profile-path <path>   Use a local .dappnode_profile instead of downloading (equivalent: LOCAL_PROFILE_PATH=...)
   --ipfs-endpoint <url>         Override IPFS gateway endpoint (equivalent: IPFS_ENDPOINT=...)
@@ -94,6 +94,13 @@ Options:
   --lite                        Install reduced package set: BIND VPN WIREGUARD DAPPMANAGER NOTIFICATIONS PREMIUM (equivalent: LITE=true)
   --packages <list>             Override package selection (comma or space separated), e.g. BIND,IPFS,VPN
   -h, --help                    Show this help
+
+On a host that already has DAppNode, packages that are installed are not changed, whatever their version, and their settings
+are kept. The installer only:
+  - installs the packages asked for with --packages, --lite or --minimal that are not installed
+  - restores the compose files that are missing or not valid
+  - updates the dappmanager, with --update
+To reset the settings of a package remove its container and its compose file, and run the installer with --packages <name>
 
 Environment variables (also supported):
         UPDATE, STATIC_IP, LOCAL_PROFILE_PATH, IPFS_ENDPOINT, PROFILE_URL, MINIMAL, LITE, PACKAGES
@@ -596,7 +603,7 @@ lock_installation() {
 
 # Of an interrupted installation only the images are used again, the other files are small
 clean_staging() {
-    rm -f "${STAGING_DIR:?}"/docker-compose-*.yml "${STAGING_DIR:?}"/dappnode_package-*.json "${STAGING_DIR:?}/.dappnode_profile"
+    rm -f "${STAGING_DIR:?}"/docker-compose-*.yml* "${STAGING_DIR:?}"/dappnode_package-*.json "${STAGING_DIR:?}/.dappnode_profile"
 }
 
 # Generic helper: returns 0 if a process is bound to the given port, 1 if not.
@@ -613,8 +620,7 @@ is_port_listening() {
     fi
 }
 
-# Check if ports 80/443 are occupied by something other than our own HTTPS container.
-# Sets HTTPS_PORTS_BLOCKED=true/false.
+# Check if ports 80/443 are occupied. Sets HTTPS_PORTS_BLOCKED=true/false.
 check_https_ports_conflict() {
     if ! command -v lsof >/dev/null 2>&1; then
         warn "lsof not found; assuming ports 80/443 are in use (HTTPS will be skipped)"
@@ -627,20 +633,12 @@ check_https_ports_conflict() {
         return
     fi
 
-    # Port 80 or 443 is in use; check if it's our own HTTPS container
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^DAppNodeCore-https.dnp.dappnode.eth$"; then
-        # Our own HTTPS container already holds the port — not a conflict
-        HTTPS_PORTS_BLOCKED=false
-    else
-        # Port 80 or 443 is used by something else
-        HTTPS_PORTS_BLOCKED=true
-    fi
+    HTTPS_PORTS_BLOCKED=true
 }
 
 # Check that ports required by VPN/Wireguard are not already in use by another process.
 # Must be called after PKGS is populated. Exits with a helpful error on conflict.
-# Ports held by our own dappnode core VPN/Wireguard containers are not conflicts —
-# the upcoming compose-up will replace them.
+# Ports held by our own dappnode core VPN/Wireguard containers are not conflicts.
 check_vpn_ports_conflict() {
     if ! command -v lsof >/dev/null 2>&1; then
         return  # cannot check; proceed and let the container report a bind error
@@ -653,7 +651,7 @@ check_vpn_ports_conflict() {
                 if is_port_listening 51820 udp; then
                     # Port 51820 is in use; check if it's our own Wireguard container
                     if docker ps --format '{{.Names}}' 2>/dev/null | grep -qE "^DAppNodeCore-.*wireguard.*\.dnp\.dappnode\.eth$"; then
-                        log "Port 51820/UDP is held by the existing DAppNode Wireguard container; it will be replaced."
+                        log "Port 51820/UDP is held by the existing DAppNode Wireguard container."
                     else
                         error "Port 51820/UDP is already in use on this host."
                         error "This port is required by the Wireguard package and must be free before installing."
@@ -670,7 +668,7 @@ check_vpn_ports_conflict() {
                 if [[ ${#vpn_blocked[@]} -gt 0 ]]; then
                     # Port(s) in use; check if held by our own OpenVPN container
                     if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^DAppNodeCore-vpn.dnp.dappnode.eth$"; then
-                        log "Port(s) ${vpn_blocked[*]} are held by the existing DAppNode VPN container; it will be replaced."
+                        log "Port(s) ${vpn_blocked[*]} are held by the existing DAppNode VPN container."
                     else
                         error "Port(s) ${vpn_blocked[*]} are already in use on this host."
                         error "These ports are required by the OpenVPN package and must be free before installing."
@@ -779,6 +777,13 @@ determine_packages() {
         return 0
     fi
 
+    # Default mode (no --packages/--minimal/--lite) on an existing node: nothing new to install.
+    # add_installed_packages adds the rest of its packages.
+    if is_existing_node; then
+        PKGS=(DAPPMANAGER)
+        return 0
+    fi
+
     # Default mode (no --packages/--minimal/--lite): install full package set.
     # HTTPS is included only when ports 80/443 are available.
     check_https_ports_conflict
@@ -797,6 +802,136 @@ determine_packages() {
         ver_var="${comp}_VERSION"
         log "$ver_var = ${!ver_var-}"
     done
+}
+
+# Print the name of a package without ".dnp.dappnode.eth": NEXUS_PROOFS -> nexus-proofs
+package_name() {
+    echo "$1" | tr '[:upper:]_' '[:lower:]-'
+}
+
+# Print the containers of a core package, in any state. An interrupted docker compose leaves
+# them with a prefix: <id>_DAppNodeCore-...
+containers_of() {
+    local name
+    name="$(package_name "$1")"
+    docker ps -a --format '{{.Names}}' | grep -E "^([0-9a-f]+_)?DAppNodeCore-([a-z0-9-]+\.)?${name}\.dnp\.dappnode\.eth$" || true
+}
+
+# Add to PKGS the packages of this node that were not asked for, to repair them if needed
+add_installed_packages() {
+    local comp yml_file
+    for comp in BIND IPFS VPN WIREGUARD HTTPS WIFI NOTIFICATIONS PREMIUM CORE NEXUS_PROOFS; do
+        [[ " ${PKGS[*]} " != *" ${comp} "* ]] || continue
+        yml_file="${DAPPNODE_CORE_DIR}/docker-compose-$(package_name "$comp").yml"
+        case "$comp" in
+            BIND)
+                # Without its container it still has to be started
+                [ -f "$yml_file" ] || [ -n "$(containers_of "$comp")" ] || continue
+                ;;
+            CORE|NEXUS_PROOFS)
+                # Not installed by this script. Older versions of it deleted their compose files
+                [ ! -f "$yml_file" ] && [ -n "$(containers_of "$comp")" ] || continue
+                ;;
+            *)
+                # The compose file stays when a package is removed, only the container tells that it is installed
+                [ -n "$(containers_of "$comp")" ] || continue
+                ;;
+        esac
+        PKGS+=("$comp")
+    done
+    log "Packages of this node: ${PKGS[*]}"
+}
+
+# True if version $1 is newer than $2
+is_newer() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
+}
+
+# Print the version of an installed package, from its compose file or else from its container
+installed_version() {
+    local comp="$1" yml_file="$2"
+    local container version=""
+    if valid_compose "$yml_file"; then
+        version="$(version_of "$yml_file")"
+    fi
+    if [ -z "$version" ]; then
+        container="$(containers_of "$comp" | sed -n 1p)"
+        [ -z "$container" ] || version="$(docker inspect -f '{{.Config.Image}}' "$container" | sed -nE 's/^.*:([0-9]+\.[0-9]+\.[0-9]+)$/\1/p')"
+    fi
+    echo "$version"
+}
+
+# Set <comp>_VERSION to the reference to download the given version of a package.
+# It fails if there is none: NOTIFICATIONS and PREMIUM are not public on GitHub, only the pinned version can be downloaded
+use_version() {
+    local comp="$1" version="$2"
+    local ver="${comp}_VERSION"
+    case "$comp" in
+        NOTIFICATIONS|PREMIUM)
+            local ref
+            ref="$(normalize_ipfs_version_ref "${!ver-}" "$comp")" || return 1
+            [[ "${ref##*:}" == "$version" ]] || return 1
+            printf -v "$ver" '%s' "$ref"
+            ;;
+        *)
+            printf -v "$ver" '%s' "$version"
+            ;;
+    esac
+}
+
+# Decide what to do with a package. Sets <comp>_ACTION, and <comp>_VERSION to the version to download:
+# - install: it is not installed
+# - update:  replace it with a newer version, with the same settings
+# - restore: its compose file is missing or not valid, get the one of the installed version
+# - keep:    it is installed, no file is changed
+# - skip:    it cannot be repaired
+decide_action() {
+    local comp="$1"
+    local ver="${comp}_VERSION" action="${comp}_ACTION"
+    local name yml_file manifest_file containers installed ref
+    name="$(package_name "$comp")"
+    yml_file="${DAPPNODE_CORE_DIR}/docker-compose-${name}.yml"
+    manifest_file="${DAPPNODE_CORE_DIR}/dappnode_package-${name}.json"
+    containers="$(containers_of "$comp")"
+    installed="$(installed_version "$comp" "$yml_file")"
+
+    if [ -z "$containers" ] && ! valid_compose "$yml_file"; then
+        printf -v "$action" install
+        # The manifest is still there if only the compose file was lost
+        installed="$(sed -nE 's/^[[:space:]]*"version":[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$manifest_file" 2>/dev/null | sed -n 1p || true)"
+        if [ -n "$installed" ] && [[ "${!ver-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && is_newer "$installed" "${!ver}"; then
+            log "${comp} ${installed} was installed, newer than ${!ver}"
+            printf -v "$ver" '%s' "$installed"
+        fi
+        return 0
+    fi
+
+    if [[ "$comp" == "DAPPMANAGER" && "${UPDATE}" == "true" && -n "$containers" && -n "$installed" && "${!ver-}" != dev:* ]]; then
+        ref="$(normalize_ipfs_version_ref "${!ver-}" "$comp")" || exit 1
+        if is_newer "${ref##*:}" "$installed"; then
+            log "${comp} will be updated from ${installed} to ${ref##*:}"
+            printf -v "$ver" '%s' "$ref"
+            printf -v "$action" update
+            return 0
+        fi
+        log "${comp} ${installed} is not older than ${ref##*:}. Not updated"
+    fi
+
+    if valid_compose "$yml_file"; then
+        printf -v "$action" keep
+        log "${comp} ${installed:-(development version)} is installed. Not changed"
+        # The version is only used to download the images or the manifest, if they are missing
+        if { images_loaded "$yml_file" && [ -f "$manifest_file" ]; } || ! use_version "$comp" "$installed"; then
+            printf -v "$ver" '%s' "$installed"
+        fi
+    elif [ -n "$installed" ] && use_version "$comp" "$installed"; then
+        printf -v "$action" restore
+        warn "The compose file of ${comp} ${installed} is missing or not valid. It will be restored with the same environment. Ports and volumes that were changed must be set again"
+    else
+        printf -v "$action" skip
+        printf -v "$ver" '%s' "$installed"
+        warn "The compose file of ${comp} ${installed:-(development version)} is missing or not valid and cannot be restored. Install it again from the UI"
+    fi
 }
 
 valid_ip() {
@@ -849,9 +984,11 @@ resolve_packages() {
     # If such variable with 'dev:'' suffix is used, then the component is built from specified branch or commit.
     # you can also specify an IPFS version like /ipfs/<cid>:<version> (the exact version is required).
     determine_packages
+    ! is_existing_node || add_installed_packages
     check_vpn_ports_conflict
     for comp in "${PKGS[@]}"; do
         ver="${comp}_VERSION"
+        decide_action "$comp"
         log "Processing $comp: ${!ver-}"
 
         raw_version_ref="${!ver-}"
@@ -866,7 +1003,7 @@ resolve_packages() {
             version_for_filenames="${raw_version_ref##*:}"
             DOWNLOAD_URL="https://github.com/dappnode/DNP_${comp}/releases/download/v${version_for_filenames}"
         fi
-        comp_lower="$(echo "$comp" | tr '[:upper:]' '[:lower:]')"
+        comp_lower="$(package_name "$comp")"
         printf -v "${comp}_URL" '%s' "${DOWNLOAD_URL}/${comp_lower}.dnp.dappnode.eth_${version_for_filenames}_linux-${ARCH}.txz"
         printf -v "${comp}_YML" '%s' "${DOWNLOAD_URL}/docker-compose.yml"
         printf -v "${comp}_MANIFEST" '%s' "${DOWNLOAD_URL}/dappnode_package.json"
@@ -986,6 +1123,70 @@ stage_compose() {
         rm -f "$yml_file"
         return 1
     fi
+
+    local action="${comp}_ACTION"
+    if [[ "${!action}" == "update" || "${!action}" == "restore" ]]; then
+        keep_settings "$comp" "$yml_file" "${!yml_file_var}" || { rm -f "$yml_file"; return 1; }
+    fi
+}
+
+# Copy the settings of an installed package to its new compose file: keep_settings <comp> <new> <current>
+keep_settings() {
+    local comp="$1" new="$2" current="$3"
+    local env_file="${new}.env" tmp="${new}.tmp"
+    local container
+
+    for container in $(containers_of "$comp"); do
+        docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container" || return 1
+    done >"$env_file"
+
+    # Each variable of the compose file, "- KEY=value" or "- KEY", takes the value that the container has
+    awk -v envfile="$env_file" '
+        BEGIN {
+            while ((getline line < envfile) > 0) {
+                i = index(line, "=")
+                if (i > 1) old[substr(line, 1, i - 1)] = substr(line, i + 1)
+            }
+        }
+        match($0, /^ *- [A-Z_][A-Z0-9_]*(=|$)/) {
+            split($0, parts, "- ")
+            key = parts[2]
+            sub(/=.*/, "", key)
+            if (key in old) {
+                # One character at a time: gsub reads backslashes in the replacement differently in each awk
+                value = ""
+                for (i = 1; i <= length(old[key]); i++) {
+                    c = substr(old[key], i, 1)
+                    if (c == "\\" || c == "\"") c = "\\" c
+                    if (c == "$") c = "$$"
+                    value = value c
+                }
+                printf "%s- \"%s=%s\"\n", parts[1], key, value
+                next
+            }
+        }
+        { print }
+    ' "$new" >"$tmp" && mv "$tmp" "$new" || return 1
+    rm -f "$env_file"
+
+    # The dappmanager has no ports of its own, but the user can add them
+    if [[ "$comp" == "DAPPMANAGER" ]] && valid_compose "$current" && ! grep -q "^    ports:" "$new"; then
+        awk '
+            FNR == NR {
+                if (/^    ports:/) in_ports = 1
+                else if (!/^      /) in_ports = 0
+                if (in_ports) ports = ports $0 "\n"
+                next
+            }
+            { print }
+            /^    container_name:/ { printf "%s", ports }
+        ' "$current" "$new" >"$tmp" && mv "$tmp" "$new" || return 1
+    fi
+
+    if ! valid_compose "$new"; then
+        error "Could not keep the settings of ${comp}"
+        return 1
+    fi
 }
 
 # Set <comp>_FILE to a complete image file of a package, downloaded if there is none
@@ -1025,15 +1226,22 @@ next_compose() {
 dappnode_core_download() {
     for comp in "${PKGS[@]}"; do
         ver="${comp}_VERSION"
-        if [[ ${!ver} != dev:* ]]; then
-            local yml_file_var="${comp}_YML_FILE"
+        local action="${comp}_ACTION"
+        if [[ ${!ver} != dev:* && "${!action}" != "skip" ]]; then
             local manifest_file_var="${comp}_MANIFEST_FILE"
 
-            if [[ "${UPDATE}" == "true" || ! -f "${!manifest_file_var}" ]]; then
-                stage_manifest "$comp" || die "Could not download ${comp}. No package was changed"
-            fi
-            if [[ "${UPDATE}" == "true" ]] || ! valid_compose "${!yml_file_var}"; then
-                stage_compose "$comp" || die "Could not download ${comp}. No package was changed"
+            if [[ "${!action}" == "keep" ]]; then
+                [ -f "${!manifest_file_var}" ] || stage_manifest "$comp" || warn "Could not restore the manifest of ${comp}"
+            elif ! stage_manifest "$comp" || ! stage_compose "$comp"; then
+                case "${!action}:${comp}" in
+                    restore:BIND|restore:DAPPMANAGER|install:*|update:*)
+                        die "Could not download ${comp}. No package was changed"
+                        ;;
+                esac
+                # It keeps running as it is, do not stop the repair of the rest
+                warn "Could not restore the compose file of ${comp}"
+                printf -v "$action" skip
+                continue
             fi
             if ! images_loaded "$(next_compose "$comp")"; then
                 stage_image "$comp" || die "Could not download ${comp}. No package was changed"
@@ -1045,7 +1253,8 @@ dappnode_core_download() {
 dappnode_core_load() {
     for comp in "${PKGS[@]}"; do
         ver="${comp}_VERSION"
-        local file_var="${comp}_FILE"
+        local file_var="${comp}_FILE" action="${comp}_ACTION"
+        [[ "${!action}" != "skip" ]] || continue
         if [[ ${!ver} != dev:* ]] && ! images_loaded "$(next_compose "$comp")"; then
             docker load -i "${!file_var}" 2>&1 | tee -a "$LOGFILE"
         fi
@@ -1055,8 +1264,10 @@ dappnode_core_load() {
 # Move the checked files to their place, each one in a single step. If this is interrupted
 # all the files are still valid, and the next run does the rest
 dappnode_core_place() {
-    local yml_file_var manifest_file_var file staged
+    local action yml_file_var manifest_file_var file staged
     for comp in "${PKGS[@]}"; do
+        action="${comp}_ACTION"
+        [[ "${!action}" != "skip" ]] || continue
         yml_file_var="${comp}_YML_FILE"
         manifest_file_var="${comp}_MANIFEST_FILE"
         # The compose file goes last, it is the one that says what is installed
