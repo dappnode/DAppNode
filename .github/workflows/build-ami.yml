@@ -1,70 +1,54 @@
-name: Build DAppNode AMI
+name: Build AMI
 
+# Builds the AWS image of a Dappnode release. The image carries that release's
+# installer and core packages and installs Dappnode on the first boot of an instance.
+#
+# Runs when a release becomes the latest one: a maintainer promotes a pre-release, or
+# publishes a release that is not a pre-release. A pre-release gets no image by
+# itself. To build one for any published release, run this workflow by hand.
 on:
-  workflow_run:
-    workflows: ["Release"]
-    types: [completed]
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release to build the image of, e.g. v0.3.31. It must be published"
+        type: string
+        required: true
+
+# Two builds of one release would only produce the same image twice.
+concurrency:
+  group: build-ami-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
   build-ami:
-    name: Build DAppNode AMI
+    name: Build AMI
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    timeout-minutes: 90
+    # The AWS role trusts this environment only, whatever started the run.
+    environment: ami
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@v6
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ secrets.IMAGE_BUILDER_ROLE_ARN }}
           aws-region: us-east-1
 
-      - name: Bump recipe and trigger AMI build
+      # The build script that runs on the instance comes from this commit. The
+      # installer, the profile and the packages come from the release.
+      - name: Build the image
         env:
-          PIPELINE_ARN: ${{ secrets.IMAGE_BUILDER_PIPELINE_ARN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          SCRIPT_REF: ${{ github.sha }}
           INFRA_ARN: ${{ secrets.IMAGE_BUILDER_INFRA_ARN }}
           DIST_ARN: ${{ secrets.IMAGE_BUILDER_DIST_ARN }}
-        run: |
-          # Get current recipe and extract component + version
-          CURRENT_RECIPE_ARN=$(aws imagebuilder get-image-pipeline \
-            --image-pipeline-arn "$PIPELINE_ARN" \
-            --query 'imagePipeline.imageRecipeArn' --output text)
-
-          CURRENT_VERSION=$(echo "$CURRENT_RECIPE_ARN" | grep -oP '[0-9]+\.[0-9]+\.[0-9]+$')
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT_VERSION"
-          NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
-          echo "Recipe: $CURRENT_VERSION -> $NEW_VERSION"
-
-          # Get component from current recipe
-          COMPONENT_ARN=$(aws imagebuilder get-image-recipe \
-            --image-recipe-arn "$CURRENT_RECIPE_ARN" \
-            --query 'imageRecipe.components[0].componentArn' --output text)
-          echo "Component: $COMPONENT_ARN"
-
-          # Create new recipe version (same component, latest Ubuntu 24)
-          RECIPE_ARN=$(aws imagebuilder create-image-recipe \
-            --name "dappnode-image" \
-            --semantic-version "$NEW_VERSION" \
-            --parent-image "arn:aws:imagebuilder:us-east-1:aws:image/ubuntu-server-24-lts-x86/x.x.x" \
-            --components "[{\"componentArn\":\"$COMPONENT_ARN\"}]" \
-            --block-device-mappings '[{"deviceName":"/dev/sda1","ebs":{"volumeSize":16,"volumeType":"gp3","deleteOnTermination":true}}]' \
-            --working-directory "/tmp" \
-            --query 'imageRecipeArn' --output text)
-
-          # Update pipeline and trigger
-          aws imagebuilder update-image-pipeline \
-            --image-pipeline-arn "$PIPELINE_ARN" \
-            --image-recipe-arn "$RECIPE_ARN" \
-            --infrastructure-configuration-arn "$INFRA_ARN" \
-            --distribution-configuration-arn "$DIST_ARN" \
-            --image-tests-configuration "imageTestsEnabled=false"
-
-          EXECUTION=$(aws imagebuilder start-image-pipeline-execution \
-            --image-pipeline-arn "$PIPELINE_ARN" \
-            --query 'imageBuildVersionArn' --output text)
-
-          echo "### AMI Build Triggered 🚀" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Recipe:** ${NEW_VERSION}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Image ARN:** ${EXECUTION}" >> "$GITHUB_STEP_SUMMARY"
+        run: .github/scripts/build-ami.sh
