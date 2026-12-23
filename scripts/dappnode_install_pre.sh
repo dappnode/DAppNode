@@ -23,13 +23,12 @@ detect_installation_type() {
 
 add_docker_repo() {
     apt-get update -y
-    apt-get remove -y docker docker-engine docker.io containerd runc | tee -a $LOG_FILE
 
     # Add Docker GPG key
     apt-get install -y ca-certificates curl lsb-release | tee -a $LOG_FILE
     install -m 0755 -d /etc/apt/keyrings
     curl -fsSL "https://download.docker.com/linux/${lsb_dist}/gpg" -o /etc/apt/keyrings/docker.asc
-    chmod a+r /etc/apt/keyrings/docker.gpg
+    chmod a+r /etc/apt/keyrings/docker.asc
 
     # Add the repository to APT sources
     echo \
@@ -40,6 +39,7 @@ add_docker_repo() {
 }
 
 # DOCKER INSTALLATION
+# Any other docker, containerd or runc package is replaced: they conflict with these ones
 install_docker() {
     apt-get update -y
     apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin | tee -a $LOG_FILE
@@ -48,7 +48,7 @@ install_docker() {
     [ -f "/usr/bin/xz" ] || (apt-get install -y xz-utils)
 
     # Not working in Ubuntu ISO because the user is not created before executing late-commands
-    USER=$(grep 1000 "/etc/passwd" | cut -f 1 -d:)
+    USER=$(awk -F: '$3 == 1000 {print $1; exit}' /etc/passwd)
     [ -z "$USER" ] || usermod -aG docker "$USER"
 
     # Disable check if ISO installation since it is not possible to check in this way
@@ -60,6 +60,29 @@ install_docker() {
             echo -e "\e[31m \n\n ERROR: docker is not installed \n\n Please re-install it \n\n \e[0m" 2>&1 | tee -a $LOG_FILE
             exit 1
         fi
+    fi
+}
+
+# Docker is installed, but without the compose plugin, as with the docker.io package
+add_docker_compose() {
+    local containers
+
+    if dpkg -s docker-ce 2>/dev/null | grep -q "^Status: install ok installed"; then
+        apt-get install -y docker-compose-plugin | tee -a $LOG_FILE
+    elif containers="$(docker ps -aq 2>/dev/null)" && [ -z "$containers" ]; then
+        install_docker
+    else
+        # Replacing docker stops every container, also the ones that are not from DAppNode: let the user decide
+        echo -e "\e[31m \n\n ERROR: the installed docker does not have the compose plugin, which DAppNode needs \n\n \e[0m"
+        echo "It has to be replaced, which stops every container of this host. To replace it, run:"
+        echo "  sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
+        echo "Then run this script again"
+        exit 1
+    fi
+
+    if ! docker compose version; then
+        echo -e "\e[31m \n\n ERROR: could not install the docker compose plugin \n\n \e[0m"
+        exit 1
     fi
 }
 
@@ -129,17 +152,13 @@ host_update() {
 }
 
 check_ubuntu_connectivity() {
-    { netplan get | grep "dhcp4: true" &>/dev/null; } || {
-        echo "Interfaces not found"
-        exit 1
-    }
+    { netplan get | grep "dhcp4: true" &>/dev/null; } ||
+        echo "WARNING: no network interface with DHCP found in netplan. Ignore this if the network of this host is configured in another way"
 }
 
 check_debian_connectivity() {
-    { [ -f /etc/network/interfaces ] && grep "iface en.* inet dhcp" /etc/network/interfaces &>/dev/null; } || {
-        echo "Interfaces not found"
-        exit 1
-    }
+    { [ -f /etc/network/interfaces ] && grep "iface en.* inet dhcp" /etc/network/interfaces &>/dev/null; } ||
+        echo "WARNING: no network interface with DHCP found in /etc/network/interfaces. Ignore this if the network of this host is configured in another way"
 }
 
 add_debian_missing_interfaces() {
@@ -177,17 +196,23 @@ if [ "$1" == "UPDATE" ]; then
     fi
 fi
 
-if find /etc/apt/ -name "*.list" -print0 | xargs --null cat | grep -q "https://download.docker.com/linux/$lsb_dist"; then
+if find /etc/apt/ \( -name "*.list" -o -name "*.sources" \) -print0 | xargs --null cat | grep -q "https://download.docker.com/linux/$lsb_dist"; then
     echo -e "\e[32m \n\n docker repo is already added \n\n \e[0m" 2>&1 | tee -a $LOG_FILE
 else
     add_docker_repo | tee -a $LOG_FILE
 fi
 
 # Only install docker if needed
-if docker -v >/dev/null 2>&1; then
+if docker compose version >/dev/null 2>&1; then
     echo -e "\e[32m \n\n docker is already installed \n\n \e[0m" 2>&1 | tee -a $LOG_FILE
 else
-    install_docker 2>&1 | tee -a $LOG_FILE
+    if docker -v >/dev/null 2>&1; then
+        add_docker_compose 2>&1 | tee -a $LOG_FILE
+    else
+        install_docker 2>&1 | tee -a $LOG_FILE
+    fi
+    # The exit of the functions above only ends their side of the pipe
+    [ "${PIPESTATUS[0]}" -eq 0 ] || [ "$ISO_INSTALLATION" = "true" ] || exit 1
 fi
 
 # Only install wireguard-dkms if needed
