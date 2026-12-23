@@ -1,0 +1,34 @@
+# EC2 Image Builder component for the Dappnode AMI. It only fetches and runs
+# scripts/dappnode_ami_build.sh, so the build logic is versioned in this repository
+# and not in AWS.
+#
+# .github/scripts/build-ami.sh creates it in AWS when it is missing. A component
+# version cannot be changed once created: after editing this file, raise
+# COMPONENT_VERSION in that script.
+name: Dappnode AMI build
+description: Runs scripts/dappnode_ami_build.sh of dappnode/DAppNode for one release.
+schemaVersion: 1.0
+
+parameters:
+  - ReleaseTag:
+      type: string
+      description: The dappnode/DAppNode release to bake into the image, e.g. v0.3.31.
+  - ScriptRef:
+      type: string
+      description: Commit of dappnode/DAppNode whose scripts/dappnode_ami_build.sh is run.
+
+phases:
+  - name: build
+    steps:
+      - name: RunBuildScript
+        action: ExecuteBash
+        onFailure: Abort
+        inputs:
+          commands:
+            - |
+              set -euo pipefail
+              curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 \
+                -o /tmp/dappnode_ami_build.sh \
+                "https://raw.githubusercontent.com/dappnode/DAppNode/{{ ScriptRef }}/scripts/dappnode_ami_build.sh"
+              RELEASE_TAG="{{ ReleaseTag }}" bash /tmp/dappnode_ami_build.sh
+              rm -f /tmp/dappnode_ami_build.sh

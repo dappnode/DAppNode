@@ -220,6 +220,18 @@ The release will contain:
   - SHASUMs for unattended and attended ISOs
   - Default credentials
 
+## AWS image
+
+**Build AMI** builds an AWS image of a release with EC2 Image Builder. It runs when a release becomes the latest one, that is when a maintainer promotes a pre-release, so the image always matches what `installer.dappnode.io` serves. A pre-release gets no image by itself. To build one for any published release, run **Build AMI** by hand with its tag.
+
+Dappnode is not installed in the image, because an install creates keys and credentials that must differ on every machine. The image carries Docker, the release's installer and profile, and the core package images of that release. A service, `dappnode-firstboot`, runs the installer on the first boot of each instance, which takes about four minutes. If the installer fails it is retried up to three times, and again on the next boot. Its output, with the VPN credentials, is in `journalctl -u dappnode-firstboot`; `dappnode_wireguard` prints the credentials again.
+
+- `scripts/dappnode_ami_build.sh` runs on the build instance and prepares the image.
+- `ami/component.yml` is the Image Builder component that fetches and runs that script. After changing it, raise `COMPONENT_VERSION` in `.github/scripts/build-ami.sh`.
+- `.github/scripts/build-ami.sh` starts the build and waits for it. It also runs locally, with AWS credentials, `AWS_REGION`, `TAG`, `SCRIPT_REF`, `INFRA_ARN` and `DIST_ARN` in the environment.
+
+The workflow needs the secrets `IMAGE_BUILDER_ROLE_ARN`, `IMAGE_BUILDER_INFRA_ARN` and `IMAGE_BUILDER_DIST_ARN`. The role is assumed through GitHub's OIDC provider from the `ami` environment. Which regions get the image, its name and who may launch it are set in the distribution configuration in AWS.
+
 ## Testing with artifacts
 
 Generate ISOs and test them by running the Github action: **Artifacts**. This action will generate an artifacts with the same assets as the release, useful for testing purposes.

@@ -195,6 +195,21 @@ check_prereqs() {
     fi
 }
 
+# First and last line of a value, without carriage returns or surrounding spaces.
+# No pipe on purpose: "printf ... | head -n 1" fails when head exits before printf
+# has written the next line, and with "set -e" that ends the install.
+first_line() {
+    local line="${1%%$'\n'*}"
+    line="${line//$'\r'/}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    printf '%s' "${line%"${line##*[![:space:]]}"}"
+}
+
+last_line() {
+    local line="${1##*$'\n'}"
+    printf '%s' "${line//$'\r'/}"
+}
+
 # Wait until dappmanager publishes INTERNAL_IP via its local HTTP endpoint.
 # Runs the curl inside the provided container and exits with error on timeout.
 # Usage: wait_for_internal_ip <container_name> [timeout_seconds] [initial_sleep_seconds] [final_sleep_seconds]
@@ -231,14 +246,14 @@ wait_for_internal_ip() {
         internal_result="$(
             docker exec -i "$container_name" sh -lc "curl -sS -w '\n%{http_code}' '$internal_ip_url' 2>/dev/null || true" 2>/dev/null || true
         )"
-        internal_http_code="$(printf '%s\n' "$internal_result" | tail -n 1 | tr -d '\r')"
-        internal_value="$(printf '%s\n' "$internal_result" | head -n 1 | tr -d '\r' | xargs)"
+        internal_http_code="$(last_line "$internal_result")"
+        internal_value="$(first_line "$internal_result")"
 
         hostname_result="$(
             docker exec -i "$container_name" sh -lc "curl -sS -w '\n%{http_code}' '$hostname_url' 2>/dev/null || true" 2>/dev/null || true
         )"
-        hostname_http_code="$(printf '%s\n' "$hostname_result" | tail -n 1 | tr -d '\r')"
-        hostname_value="$(printf '%s\n' "$hostname_result" | head -n 1 | tr -d '\r' | xargs)"
+        hostname_http_code="$(last_line "$hostname_result")"
+        hostname_value="$(first_line "$hostname_result")"
 
         if [[ "$internal_http_code" == "200" && -n "$internal_value" && "$internal_value" != "null" && "$hostname_http_code" == "200" && -n "$hostname_value" && "$hostname_value" != "null" ]]; then
             sleep "$final_sleep_seconds" # Extra buffer to ensure values are fully propagated before we proceed
