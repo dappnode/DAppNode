@@ -373,6 +373,11 @@ else
 fi
 DAPPNODE_CORE_DIR="${DAPPNODE_DIR}/DNCORE"
 LOGS_DIR="$DAPPNODE_DIR/logs"
+# New files are downloaded and checked here before they replace any other. It cannot be inside DNCORE:
+# all the compose files in there are used
+STAGING_DIR="${DAPPNODE_DIR}/staging"
+# Last version of the files replaced by this script
+BACKUP_DIR="${DAPPNODE_DIR}/backup"
 # Files
 LOGFILE="${LOGS_DIR}/dappnode_install.log"
 DAPPNODE_PROFILE="${DAPPNODE_CORE_DIR}/.dappnode_profile"
@@ -403,16 +408,18 @@ fi
 ##############################
 
 # Download a file: download_file <destination> <url>
+# The destination is only written if the download is complete
 download_file() {
     local dest="$1"
     local url="$2"
     log "Downloading from $url to $dest"
     mkdir -p "$(dirname "$dest")"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL -o "$dest" "$url"
-        return
+        curl -fsSL -o "${dest}.part" "$url" || return 1
+    else
+        wget -q --show-progress --progress=bar:force -O "${dest}.part" "$url" || return 1
     fi
-    wget -q --show-progress --progress=bar:force -O "$dest" "$url"
+    mv "${dest}.part" "$dest"
 }
 
 # Download content to stdout: download_stdout <url>
@@ -559,14 +566,8 @@ patch_dappmanager_compose_for_macos() {
 }
 
 bootstrap_filesystem() {
-    # Clean if update — only the logfile and profile are removed here.
-    # Removing the profile early forces ensure_profile_loaded to re-download
-    # the latest one (so resolved package versions match the new release).
-    # Composes/manifests/archives are removed later by clean_for_update,
-    # AFTER preflight passes — see comment in main().
     if [[ "${UPDATE}" == "true" ]]; then
         rm -f "${LOGFILE}" || true
-        rm -f "${DAPPNODE_CORE_DIR}/.dappnode_profile" || true
     fi
 
     # Create necessary directories
@@ -576,24 +577,26 @@ bootstrap_filesystem() {
     mkdir -p "${DAPPNODE_CORE_DIR}/scripts"
     mkdir -p "${DAPPNODE_DIR}/config"
     mkdir -p "${LOGS_DIR}"
+    mkdir -p "${BACKUP_DIR}"
+    mkdir -p "${STAGING_DIR}"
+    # The compose files can have passwords
+    chmod 700 "${BACKUP_DIR}" "${STAGING_DIR}"
 
     # Ensure the log file path exists before first use by helpers.
     touch "${LOGFILE}" || true
 }
 
-# Destructive: remove on-disk artifacts from the previous install so fresh
-# downloads take their place. Must only run AFTER preflight checks have passed —
-# otherwise a failing preflight (e.g. port conflict) leaves the host with no
-# compose files on disk while running containers continue to hold the ports.
-clean_for_update() {
-    if [[ "${UPDATE}" != "true" ]]; then
-        return 0
-    fi
-    log "Cleaning for update..."
-    rm -f "${DAPPNODE_CORE_DIR}"/docker-compose-*.yml || true
-    rm -f "${DAPPNODE_CORE_DIR}"/dappnode_package-*.json || true
-    rm -f "${DAPPNODE_CORE_DIR}"/*.tar.xz || true
-    rm -f "${DAPPNODE_CORE_DIR}"/*.txz || true
+# Two installations at the same time would use the same staging files
+lock_installation() {
+    # Not available on macOS
+    command -v flock >/dev/null 2>&1 || return 0
+    exec 9>"${STAGING_DIR}/lock"
+    flock -n 9 || die "Another installation is running"
+}
+
+# Of an interrupted installation only the images are used again, the other files are small
+clean_staging() {
+    rm -f "${STAGING_DIR:?}"/docker-compose-*.yml "${STAGING_DIR:?}"/dappnode_package-*.json "${STAGING_DIR:?}/.dappnode_profile"
 }
 
 # Generic helper: returns 0 if a process is bound to the given port, 1 if not.
@@ -822,16 +825,23 @@ configure_static_ip() {
 }
 
 ensure_profile_loaded() {
+    # A new profile replaces the current one with the rest of the files, in dappnode_core_place
+    local profile="${STAGING_DIR}/.dappnode_profile"
+
     # If LOCAL_PROFILE_PATH is set, use it as the profile source instead of downloading
     if [[ -n "${LOCAL_PROFILE_PATH}" ]]; then
         log "Using local profile: ${LOCAL_PROFILE_PATH}"
-        cp "$LOCAL_PROFILE_PATH" "$DAPPNODE_PROFILE"
-    elif [[ ! -f "$DAPPNODE_PROFILE" ]]; then
-        download_file "${DAPPNODE_PROFILE}" "${PROFILE_URL}"
+        cp "$LOCAL_PROFILE_PATH" "$profile"
+    elif [[ "${UPDATE}" == "true" || ! -f "$DAPPNODE_PROFILE" ]]; then
+        download_file "$profile" "${PROFILE_URL}" || die "Could not download the profile from ${PROFILE_URL}"
+    else
+        profile="$DAPPNODE_PROFILE"
     fi
 
+    { bash -n "$profile" && grep -q "DAPPMANAGER_VERSION=" "$profile"; } || die "Not a valid profile: ${profile}"
+
     # shellcheck disable=SC1090
-    source "${DAPPNODE_PROFILE}"
+    source "$profile"
 }
 
 resolve_packages() {
@@ -891,8 +901,8 @@ dappnode_core_build() {
             comp_lower="$(echo "$comp" | tr '[:upper:]' '[:lower:]')"
             sed_inplace "s~^\(\s*image\s*:\s*\).*~\1${comp_lower}.dnp.dappnode.eth:${docker_ver}~" "DNP_${comp}/docker-compose.yml"
             docker compose -f ./DNP_"${comp}"/docker-compose.yml build
-            cp "./DNP_${comp}/docker-compose.yml" "${DAPPNODE_CORE_DIR}/docker-compose-${comp_lower}.yml"
-            cp "./DNP_${comp}/dappnode_package.json" "${DAPPNODE_CORE_DIR}/dappnode_package-${comp_lower}.json"
+            cp "./DNP_${comp}/docker-compose.yml" "${STAGING_DIR}/docker-compose-${comp_lower}.yml"
+            cp "./DNP_${comp}/dappnode_package.json" "${STAGING_DIR}/dappnode_package-${comp_lower}.json"
             rm -rf "./DNP_${comp}"
             popd >/dev/null || {
                 error "Error on popd"
@@ -903,35 +913,130 @@ dappnode_core_build() {
     done
 }
 
+# True if a compose file exists and docker compose can use it
+valid_compose() {
+    [ -f "$1" ] && docker compose -f "$1" config -q >/dev/null 2>&1
+}
+
+# Print the images of a compose file, one per line
+images_of() {
+    sed -nE "s/^[[:space:]]*image:[[:space:]]*[\"']?([^\"'[:space:]]+)[\"']?[[:space:]]*\$/\1/p" "$1"
+}
+
+# Print the version x.y.z of the package of a compose file, or nothing if it has another format
+version_of() {
+    images_of "$1" | sed -nE 's/^[a-z0-9.-]+\.dnp\.dappnode\.eth:([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | sed -n 1p
+}
+
+# True if docker has all the images of a compose file
+images_loaded() {
+    local image
+    for image in $(images_of "$1"); do
+        docker image inspect "$image" >/dev/null 2>&1 || return 1
+    done
+}
+
+valid_image_file() {
+    [ -s "$1" ] || return 1
+    # Not available by default on macOS
+    command -v xz >/dev/null 2>&1 || return 0
+    xz -t "$1" 2>/dev/null
+}
+
+# Download the manifest of a package to the staging dir, and check it
+stage_manifest() {
+    local comp="$1"
+    local ver="${comp}_VERSION" manifest_var="${comp}_MANIFEST" manifest_file_var="${comp}_MANIFEST_FILE"
+    local manifest_file version
+    manifest_file="${STAGING_DIR}/$(basename "${!manifest_file_var}")"
+    version="${!ver##*:}"
+
+    log "Downloading ${comp} manifest..."
+    download_file "$manifest_file" "${!manifest_var}" || return 1
+    if ! grep -q "\"version\"[[:space:]]*:[[:space:]]*\"${version}\"" "$manifest_file"; then
+        error "The manifest of ${comp} is not valid or is not of version ${version}: ${!manifest_var}"
+        rm -f "$manifest_file"
+        return 1
+    fi
+}
+
+# Download the compose file of a package to the staging dir, and check it
+stage_compose() {
+    local comp="$1"
+    local ver="${comp}_VERSION" yml_var="${comp}_YML" yml_file_var="${comp}_YML_FILE"
+    local yml_file version
+    yml_file="${STAGING_DIR}/$(basename "${!yml_file_var}")"
+    version="${!ver##*:}"
+
+    log "Downloading ${comp} yml..."
+    download_file "$yml_file" "${!yml_var}" || return 1
+
+    # macOS: patch compose files for Docker Desktop compatibility
+    if $IS_MACOS; then
+        remove_logging_section "$yml_file"
+        patch_compose_paths "$yml_file"
+        # Inject macOS-specific env vars into the dappmanager compose
+        if [[ "$comp" == "DAPPMANAGER" ]]; then
+            patch_dappmanager_compose_for_macos "$yml_file"
+        fi
+    fi
+
+    if ! valid_compose "$yml_file" || [[ "$(version_of "$yml_file")" != "$version" ]]; then
+        error "The compose file of ${comp} is not valid or is not of version ${version}: ${!yml_var}"
+        rm -f "$yml_file"
+        return 1
+    fi
+}
+
+# Set <comp>_FILE to a complete image file of a package, downloaded if there is none
+stage_image() {
+    local comp="$1"
+    local file_var="${comp}_FILE" url_var="${comp}_URL"
+    local file
+
+    # The ISO brings the images in DNCORE. An interrupted installation leaves them in the staging dir
+    for file in "${STAGING_DIR}/$(basename "${!file_var}")" "${!file_var}"; do
+        if valid_image_file "$file"; then
+            log "Using ${file}"
+            printf -v "$file_var" '%s' "$file"
+            return 0
+        fi
+    done
+
+    log "Downloading ${comp} tar..."
+    file="${STAGING_DIR}/$(basename "${!file_var}")"
+    download_file "$file" "${!url_var}" || return 1
+    if ! valid_image_file "$file"; then
+        error "The image file of ${comp} is not valid: ${!url_var}"
+        return 1
+    fi
+    printf -v "$file_var" '%s' "$file"
+}
+
+# Print the compose file that a package will have after the installation
+next_compose() {
+    local yml_file_var="$1_YML_FILE"
+    local staged
+    staged="${STAGING_DIR}/$(basename "${!yml_file_var}")"
+    if [ -f "$staged" ]; then echo "$staged"; else echo "${!yml_file_var}"; fi
+}
+
+# Download and check everything that is missing. Nothing in use is changed
 dappnode_core_download() {
     for comp in "${PKGS[@]}"; do
         ver="${comp}_VERSION"
         if [[ ${!ver} != dev:* ]]; then
-            local file_var="${comp}_FILE"
-            local url_var="${comp}_URL"
             local yml_file_var="${comp}_YML_FILE"
-            local yml_var="${comp}_YML"
             local manifest_file_var="${comp}_MANIFEST_FILE"
-            local manifest_var="${comp}_MANIFEST"
 
-            # Download DAppNode Core Images if needed
-            log "Downloading ${comp} tar..."
-            [ -f "${!file_var}" ] || download_file "${!file_var}" "${!url_var}" || exit 1
-            # Download DAppNode Core docker-compose yml files if needed
-            log "Downloading ${comp} yml..."
-            [ -f "${!yml_file_var}" ] || download_file "${!yml_file_var}" "${!yml_var}" || exit 1
-            # Download DAppNode Core manifest files if needed
-            log "Downloading ${comp} manifest..."
-            [ -f "${!manifest_file_var}" ] || download_file "${!manifest_file_var}" "${!manifest_var}" || exit 1
-
-            # macOS: patch compose files for Docker Desktop compatibility
-            if $IS_MACOS; then
-                remove_logging_section "${!yml_file_var}"
-                patch_compose_paths "${!yml_file_var}"
-                # Inject macOS-specific env vars into the dappmanager compose
-                if [[ "$comp" == "DAPPMANAGER" ]]; then
-                    patch_dappmanager_compose_for_macos "${!yml_file_var}"
-                fi
+            if [[ "${UPDATE}" == "true" || ! -f "${!manifest_file_var}" ]]; then
+                stage_manifest "$comp" || die "Could not download ${comp}. No package was changed"
+            fi
+            if [[ "${UPDATE}" == "true" ]] || ! valid_compose "${!yml_file_var}"; then
+                stage_compose "$comp" || die "Could not download ${comp}. No package was changed"
+            fi
+            if ! images_loaded "$(next_compose "$comp")"; then
+                stage_image "$comp" || die "Could not download ${comp}. No package was changed"
             fi
         fi
     done
@@ -940,16 +1045,35 @@ dappnode_core_download() {
 dappnode_core_load() {
     for comp in "${PKGS[@]}"; do
         ver="${comp}_VERSION"
-        if [[ ${!ver} != dev:* ]]; then
-            local comp_lower image file_var
-            comp_lower="$(echo "$comp" | tr '[:upper:]' '[:lower:]')"
-            image="${comp_lower}.dnp.dappnode.eth:${!ver##*:}"
-            file_var="${comp}_FILE"
-            if [[ -z "$(docker images -q "$image" 2>/dev/null)" ]]; then
-                docker load -i "${!file_var}" 2>&1 | tee -a "$LOGFILE"
-            fi
+        local file_var="${comp}_FILE"
+        if [[ ${!ver} != dev:* ]] && ! images_loaded "$(next_compose "$comp")"; then
+            docker load -i "${!file_var}" 2>&1 | tee -a "$LOGFILE"
         fi
     done
+}
+
+# Move the checked files to their place, each one in a single step. If this is interrupted
+# all the files are still valid, and the next run does the rest
+dappnode_core_place() {
+    local yml_file_var manifest_file_var file staged
+    for comp in "${PKGS[@]}"; do
+        yml_file_var="${comp}_YML_FILE"
+        manifest_file_var="${comp}_MANIFEST_FILE"
+        # The compose file goes last, it is the one that says what is installed
+        for file in "${!manifest_file_var}" "${!yml_file_var}"; do
+            staged="${STAGING_DIR}/$(basename "$file")"
+            [ -f "$staged" ] || continue
+            [ ! -f "$file" ] || cp -p "$file" "$BACKUP_DIR/"
+            mv "$staged" "$file"
+        done
+    done
+
+    if [ -f "${STAGING_DIR}/.dappnode_profile" ]; then
+        mv "${STAGING_DIR}/.dappnode_profile" "$DAPPNODE_PROFILE"
+    fi
+
+    # Already loaded into docker
+    rm -f "${STAGING_DIR:?}"/*.txz* "${DAPPNODE_CORE_DIR:?}"/*.txz*
 }
 
 customMotd() {
@@ -1152,19 +1276,24 @@ main() {
     validate_install_mode
 
     bootstrap_filesystem
+    lock_installation
+    clean_staging
     check_prereqs
     configure_static_ip
     ensure_profile_loaded
     resolve_packages
-    # Destructive cleanup runs only after preflight (resolve_packages -> check_vpn_ports_conflict)
-    # has passed; otherwise a failing port check would wipe the on-disk composes while the
-    # running containers still hold the ports, leaving the node un-restartable.
-    clean_for_update
 
     echo "" 2>&1 | tee -a "$LOGFILE"
     log "##############################################"
     log "####          DAPPNODE INSTALLER          ####"
     log "##############################################"
+
+    log "Building DAppNode Core if needed..."
+    dappnode_core_build
+
+    # Before any change: without network the node stays as it was
+    log "Downloading DAppNode Core..."
+    dappnode_core_download
 
     # --- Linux-only setup steps ---
     if $IS_LINUX; then
@@ -1196,17 +1325,12 @@ main() {
     log "Creating dncore_network if needed..."
     docker network create --driver bridge --subnet 172.33.0.0/16 dncore_network 2>&1 | tee -a "$LOGFILE" || true
 
-    log "Building DAppNode Core if needed..."
-    dappnode_core_build
-
-    log "Downloading DAppNode Core..."
-    dappnode_core_download
+    log "Loading DAppNode Core..."
+    dappnode_core_load
+    dappnode_core_place
 
     # Build compose args now that compose files exist
     build_dncore_compose_args
-
-    log "Loading DAppNode Core..."
-    dappnode_core_load
 
     # --- Start DAppNode ---
     if $IS_LINUX; then
