@@ -128,8 +128,11 @@ download_content_hashes() {
     mv "${hash_file}.part" "$hash_file"
 }
 
-# The marker is removed only after a successful install, so a first boot that fails,
-# for example without network, is retried on the next boot.
+# The marker is removed only after a successful install. An install that fails, for
+# example without network, is retried a few times and then again on the next boot.
+#
+# The output stays in the journal and off the console: the installer prints the VPN
+# credentials, and on EC2 the console log can be read through the AWS API.
 install_first_boot_service() {
     log "Setting the installer to run on the first boot"
     cat >"${SCRIPTS_DIR}/dappnode_ami_firstboot.sh" <<EOF
@@ -147,14 +150,18 @@ Wants=network-online.target
 After=network-online.target docker.service cloud-init.service
 Requires=docker.service
 ConditionPathExists=${FIRST_BOOT_MARKER}
+StartLimitIntervalSec=30min
+StartLimitBurst=4
 
 [Service]
 Type=oneshot
 Environment=HOME=/root
 Environment=DEBIAN_FRONTEND=noninteractive
 ExecStart=${SCRIPTS_DIR}/dappnode_ami_firstboot.sh
-StandardOutput=journal+console
-StandardError=journal+console
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
