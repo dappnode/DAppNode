@@ -245,10 +245,6 @@ A run by hand does not touch AWS Marketplace unless its `marketplace` input says
 
 The role needs `aws-marketplace:DescribeEntity`, `aws-marketplace:StartChangeSet` and `aws-marketplace:DescribeChangeSet` on the product, and `iam:PassRole` on `AWSMarketplaceAssetIngestion`, the role AWS Marketplace assumes to read the image.
 
-## Testing with artifacts
-
-Generate ISOs and test them by running the Github action: **Artifacts**. This action will generate an artifacts with the same assets as the release, useful for testing purposes.
-
 ## Versioning
 
 We use [SemVer](http://semver.org/) for versioning. For the versions available, see the [tags on this repository](https://github.com/dappnode/DAppNode/tags).
